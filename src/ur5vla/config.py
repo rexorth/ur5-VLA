@@ -161,6 +161,13 @@ class SafetyConfig:
     # guarded; the UR's protective stop stays the hard backstop. None = off (saturation just trips
     # ft_limit_nm on the clipped reading, as before). Force is unaffected (its axes don't saturate).
     ft_limit_nm_estimate: float | None = None
+    # On the CONTACT wrench, per axis: the F/T sensor's binned readings (RobotState.ft_min / ft_max)
+    # less the tool's weight (ft_sensor.tool_mass_kg / tool_com_m, relative to the calibration pose
+    # where the sensor was zeroed), so the limit does not drift as the wrist turns. Any |F_axis| over
+    # contact_limit_n or |T_axis| over contact_limit_nm stops the arm. None disables. Needs an F/T
+    # sensor and the tool model; the raw ft_limit_n / ft_limit_nm stay as the backstop.
+    contact_limit_n: float | None = None
+    contact_limit_nm: float | None = None
     # Hold when a chunk is overdue: none arrived within watchdog_factor x the expected gap
     # between chunks, max((1 - control.refill_fraction) x chunk duration, last latency).
     watchdog_factor: float = 1.5
@@ -182,7 +189,7 @@ class SafetyConfig:
         if self.watchdog_max_s is not None and self.watchdog_max_s <= 0:
             raise ConfigError('safety.watchdog_max_s must be > 0, or null for no cap')
         for key in ('max_tcp_speed_m_s', 'max_tracking_error_deg', 'ft_limit_n', 'ft_limit_nm',
-                    'ft_limit_nm_estimate'):
+                    'ft_limit_nm_estimate', 'contact_limit_n', 'contact_limit_nm'):
             if getattr(self, key) is not None and getattr(self, key) <= 0:
                 raise ConfigError(f'safety.{key} must be > 0, or null to disable')
         if self.max_step_rad <= 0:
@@ -303,6 +310,15 @@ class FTSensorConfig:
     # The calibration pose, joint degrees: before each demo (and `ur5vla prepare`) the arm moves
     # here, still and touching nothing, and the sensor is zeroed. Required with a sensor.
     tare_q_deg: list[float] | None = None
+    # RobotState.ft_min / ft_max are taken over the raw readings averaged into bins of this length,
+    # s (a simulator reads its contact force about this often), not over single noisy readings.
+    peak_bin_s: float = 0.002
+    # The tool stack past the sensor (its mounts, the gripper, the camera), for taking its weight off
+    # the reading: mass, kg, and centre of mass, m, from the sensor's torque origin in the flange's
+    # axes. Fitted on the 2026-11-06 door demo (episode 8). Used only where a contact wrench is
+    # needed (safety.contact_limit_n / _nm, a policy that reads it); null mass = no model.
+    tool_mass_kg: float | None = 1.324
+    tool_com_m: list[float] = field(default_factory=lambda: [0.0020, -0.0026, 0.0549])
 
     def __post_init__(self):
         if self.type not in FT_SENSOR_TYPES:
@@ -311,6 +327,12 @@ class FTSensorConfig:
             raise ConfigError('ft_sensor.timeout_s and connect_timeout_s must be > 0')
         if self.tare_q_deg is not None and len(self.tare_q_deg) != 6:
             raise ConfigError('ft_sensor.tare_q_deg needs 6 values')
+        if self.peak_bin_s <= 0:
+            raise ConfigError('ft_sensor.peak_bin_s must be > 0')
+        if self.tool_mass_kg is not None and not 0 < self.tool_mass_kg < 20:
+            raise ConfigError('ft_sensor.tool_mass_kg must be in kg, between 0 and 20, or null')
+        if len(self.tool_com_m) != 3 or max(map(abs, self.tool_com_m)) > 0.5:
+            raise ConfigError('ft_sensor.tool_com_m needs 3 values in metres')
 
 
 LEADER_TYPES = ('none', 'gello_as5600')
@@ -522,17 +544,28 @@ def parse(raw: dict[str, Any], source: str | None = None) -> RunConfig:
                               f'got {cam["rotate"]!r}')
     policy = raw.get('policy') or {}
     if policy and 'backend' not in policy:
-        raise ConfigError('policy.backend is required (openpi | lerobot | replay | scripted)')
+        raise ConfigError('policy.backend is required (openpi | lerobot | replay | scripted | door, '
+                          'or package.module:Class)')
+    safety = from_dict(SafetyConfig, raw.get('safety'), 'safety')
+    ft_sensor = from_dict(FTSensorConfig, raw.get('ft_sensor'), 'ft_sensor')
+    if safety.contact_limit_n is not None or safety.contact_limit_nm is not None:
+        missing = [what for what, absent in (('an F/T sensor (ft_sensor.type)', ft_sensor.type == 'none'),
+                                             ('ft_sensor.tool_mass_kg', ft_sensor.tool_mass_kg is None),
+                                             ('ft_sensor.tare_q_deg', ft_sensor.tare_q_deg is None))
+                   if absent]
+        if missing:
+            raise ConfigError(f"safety.contact_limit_n / contact_limit_nm need {', '.join(missing)}: the "
+                              f"contact wrench is the reading less the tool's weight since the tare pose")
     return RunConfig(
         robot=from_dict(RobotConfig, raw.get('robot'), 'robot'),
         cameras=cameras,
         policy=policy,
         control=from_dict(ControlConfig, raw.get('control'), 'control'),
-        safety=from_dict(SafetyConfig, raw.get('safety'), 'safety'),
+        safety=safety,
         logging=from_dict(LoggingConfig, raw.get('logging'), 'logging'),
         teleop=from_dict(TeleopConfig, raw.get('teleop'), 'teleop'),
         gripper=from_dict(GripperConfig, raw.get('gripper'), 'gripper'),
-        ft_sensor=from_dict(FTSensorConfig, raw.get('ft_sensor'), 'ft_sensor'),
+        ft_sensor=ft_sensor,
         leader=from_dict(LeaderConfig, raw.get('leader'), 'leader'),
         sim=from_dict(SimConfig, raw.get('sim'), 'sim'),
         prompt=str(raw.get('prompt') or ''),

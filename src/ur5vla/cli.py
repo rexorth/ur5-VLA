@@ -52,7 +52,7 @@ from .cameras import CameraSource, build_cameras
 from .control import ControlLoop, SafetyLayer
 from .control.safety import cause, describe
 from .keys import KeyListener
-from .policy import build_backend
+from .policy import BackendContext, backend_class, build_backend
 from .perception.cube import CubeError
 from .perception.handeye import CalibrationError
 from .perception.tags import TagError
@@ -891,6 +891,7 @@ def cmd_policy_check(args) -> int:
     try:
         gripper.connect(read_only=True)
         ft.connect()
+        backend.attach(_backend_context(cfg, cameras))
         info = backend.connect()
         print(f'connected: {info}')
         loop = ControlLoop(cfg, arm, gripper, cameras, backend, info, ft)
@@ -915,14 +916,21 @@ def cmd_policy_check(args) -> int:
     return 0
 
 
+def _backend_context(cfg: config_mod.RunConfig, cameras: dict[str, CameraSource]) -> BackendContext:
+    """What PolicyBackend.attach() gets: the config, and each started camera's intrinsics."""
+    return BackendContext(cfg, {name: cam.intrinsics() for name, cam in cameras.items()})
+
+
 def cmd_run(args) -> int:
     cfg = _load(args)
     prompt = args.prompt or cfg.prompt
     backend_name = cfg.policy['backend']
-    if not prompt and backend_name != 'replay':
+    if not prompt and backend_class(backend_name).needs_prompt:
         print('a prompt is required (--prompt or `prompt:` in the config)', file=sys.stderr)
         return 2
-    run_name = f'{time.strftime("%Y%m%d-%H%M%S")}_{backend_name}' + (f'_{args.tag}' if args.tag else '')
+    backend_tag = backend_name.rsplit(':', 1)[-1]           # package.module:Class -> Class
+    run_name = (f'{time.strftime("%Y%m%d-%H%M%S")}_{backend_tag}' + ('_shadow' if args.shadow else '')
+                + (f'_{args.tag}' if args.tag else ''))
     run_dir = Path(cfg.logging.root) / run_name
     with sessionlog.session_log(run_dir / sessionlog.NAME):
         return _run_episodes(args, cfg, prompt, run_name, run_dir)
@@ -937,14 +945,23 @@ def _run_episodes(args, cfg: config_mod.RunConfig, prompt: str, run_name: str, r
     viewer = None
     try:
         viewer = _start_viewer(args, cameras, f'ur5vla run {run_name}')
+        backend.attach(_backend_context(cfg, cameras))
         info = backend.connect()
         log.info('policy: %s', info)
         _connect_arm(cfg, arm)
         gripper.connect()
         ft.connect()
-        compliance = _open_compliance(cfg)      # the same spring teleop/demos used, if enabled
+        if args.shadow and cfg.robot.compliance.enabled:
+            print('--shadow: the compliance spring is off (nothing moves for it to act on)', flush=True)
+        compliance = None if args.shadow else _open_compliance(cfg)  # the same spring teleop/demos used
         loop = ControlLoop(cfg, arm, gripper, cameras, backend, info, ft, compliance=compliance,
-                           on_violation=args.on_violation)
+                           on_violation=args.on_violation, shadow=args.shadow)
+        if args.shadow:
+            print('SHADOW MODE: the policy runs on the live sensors and every safety check runs, but NO '
+                  'servoJ and NO gripper command is sent during an episode: the arm stays where it is. '
+                  'What it would have been sent is recorded (ticks q_cmd / g_cmd). The moves to the '
+                  'calibration and start poses before each episode still happen, as usual after '
+                  'confirmation.', flush=True)
         if compliance is not None:
             print(f'COMPLIANCE on: the arm yields to force like a spring (stiffness '
                   f'{cfg.robot.compliance.stiffness_n_m:.0f} N/m), as it did while the demos were '
@@ -976,7 +993,7 @@ def _run_episodes(args, cfg: config_mod.RunConfig, prompt: str, run_name: str, r
             recorder.start({'run': run_name, 'episode': ep, 'kind': 'rollout', 'prompt': prompt,
                             'config_path': cfg.source,
                             'config': cfg.raw, 'dry_run': cfg.robot.dry_run,
-                            'on_violation': args.on_violation,
+                            'on_violation': args.on_violation, 'shadow': args.shadow,
                             'policy_info': dataclasses.asdict(info), 'start': _start_meta(cfg, args),
                             **prepared})
             print('running: [space] or [e] = e-stop, [d] = episode done, Ctrl-C = e-stop', flush=True)
@@ -2262,6 +2279,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "in-limit; 'ignore' sends the command anyway (NaN still skipped), leaving only "
                         "the robot's own pendant limits as the backstop. The e-stop, the robot's own "
                         "stops, link/data loss and gripper/F-T faults always end the episode.")
+    p.add_argument('--shadow', action='store_true',
+                   help='run the policy on the live sensors with every safety check, but send the arm '
+                        'and gripper nothing during episodes: the commands it would have sent are '
+                        'recorded (q_cmd, g_cmd). For bringing up a new policy')
     p.add_argument('--max-seconds', type=float, help='overrides control.max_episode_s')
     p.add_argument('--tag', help='appended to the run directory name')
     p.add_argument('--start', metavar='NAME', help='start each episode at robot.start_poses[NAME] instead of robot.start_q_deg')

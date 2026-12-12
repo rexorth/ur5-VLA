@@ -2,7 +2,7 @@
 
     meta.json                 config as loaded, prompt, backend info, clock anchors, outcome
     ticks.npz                 every execution tick: state read, command sent, loop mode
-    chunks.jsonl              every chunk received: t_obs, latency, targets, frames it saw
+    chunks.jsonl              every chunk received: t_obs, t_start, latency, targets, frames it saw
     events.jsonl              safety stops, holds, resumes, backend errors
     cameras/<name>/index.csv  seq, t_capture, rgb, depth (paths relative to this file), and the
                               frame's image settings where the camera reports them
@@ -50,8 +50,10 @@ INDEX_FIELDS = ('seq', 't_capture', 'rgb', 'depth', *SETTING_FIELDS)
 # ever wanted, is q_cmd - q_ref, so it is not stored separately. q_ref lets a future conversion use
 # the reference as the action and re-apply the spring live at inference (docs/procedures.md
 # compliance, "At policy run time"). Older recordings predate the field; readers must guard on it.
+# ft_min / ft_max: the per-axis extremes of the F/T sensor's binned readings behind each tick's `ft`
+# (a mean), so the peaks a policy or the contact limit saw can be checked; newer than q_ref, guard too.
 TICK_FIELDS = ('t', 'q', 'qd', 'tcp_pose', 'wrench', 'gripper', 'q_cmd', 'g_cmd', 'mode', 'loop_dt',
-               'ft', 'q_ref')
+               'ft', 'q_ref', 'ft_min', 'ft_max')
 
 
 def _jsonable(x: Any) -> Any:

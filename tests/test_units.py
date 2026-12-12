@@ -36,16 +36,16 @@ def test_fk_rotation_is_orthonormal_and_offset_applies():
 
 # ---- chunk buffer ----
 
-def _chunk(q_rows, dt=1 / 15, t_obs=0.0, g=None):
+def _chunk(q_rows, dt=1 / 15, t_start=0.0, g=None):
     q = np.asarray(q_rows, dtype=float)
-    return ActionChunk(q, np.zeros(len(q)) if g is None else g, dt, t_obs)
+    return ActionChunk(q, np.zeros(len(q)) if g is None else g, dt, t_start)
 
 
 def test_merge_interpolates_policy_rate_to_tick():
     buf = ChunkBuffer(TICK, crossfade_steps=0)
     q = np.zeros((4, 6))
     q[:, 0] = [0.0, 0.1, 0.2, 0.3]
-    buf.merge(_chunk(q, dt=0.1), now=0.0)
+    buf.merge(_chunk(q, dt=0.1), now=0.0, resets_before_obs=buf.resets)
     np.testing.assert_allclose(buf.sample(0.05)[0][0], 0.05)
     np.testing.assert_allclose(buf.sample(0.24)[0][0], 0.24)
     assert buf.sample(0.31) is None                # past the end of the chunk
@@ -55,22 +55,32 @@ def test_merge_trims_steps_already_due():
     buf = ChunkBuffer(TICK, crossfade_steps=0)
     q = np.zeros((10, 6))
     q[:, 1] = np.arange(10) * 0.01
-    res = buf.merge(_chunk(q, dt=0.1, t_obs=0.0), now=0.35)    # 350 ms of latency
+    res = buf.merge(_chunk(q, dt=0.1, t_start=0.0), now=0.35, resets_before_obs=buf.resets)    # 350 ms of latency
     assert res.accepted and res.skipped_steps == 4             # steps at 0, .1, .2, .3
     np.testing.assert_allclose(buf.sample(0.35)[0][1], 0.035)  # picks up mid-chunk, on time
 
 
 def test_merge_rejects_chunk_entirely_in_the_past():
     buf = ChunkBuffer(TICK, crossfade_steps=0)
-    res = buf.merge(_chunk(np.zeros((3, 6)), dt=0.1, t_obs=0.0), now=1.0)
+    res = buf.merge(_chunk(np.zeros((3, 6)), dt=0.1, t_start=0.0), now=1.0, resets_before_obs=buf.resets)
     assert not res.accepted and buf.sample(1.0) is None
+
+
+def test_merge_refuses_a_chunk_from_before_a_reset():
+    buf = ChunkBuffer(TICK, crossfade_steps=0)
+    buf.reset(np.zeros(6), 0.0)
+    since = buf.resets
+    buf.reset(np.full(6, 0.1), 0.0)
+    res = buf.merge(_chunk(np.ones((4, 6)), dt=0.1, t_start=1.0), now=1.0, resets_before_obs=since)
+    assert not res.accepted and res.refused == 'reset' and buf.sample(1.0) is None
+    assert buf.merge(_chunk(np.ones((4, 6)), dt=0.1, t_start=1.0), now=1.0, resets_before_obs=buf.resets).accepted
 
 
 def test_crossfade_starts_at_old_trajectory_and_ends_at_new():
     buf = ChunkBuffer(TICK, crossfade_steps=5)
     buf.reset(np.zeros(6), 0.0)
     target = np.full((30, 6), 0.2)
-    buf.merge(_chunk(target, dt=0.1, t_obs=0.0), now=0.0)
+    buf.merge(_chunk(target, dt=0.1, t_start=0.0), now=0.0, resets_before_obs=buf.resets)
     np.testing.assert_allclose(buf.sample(0.0)[0], 0.0)        # starts at the hold pose
     np.testing.assert_allclose(buf.sample(0.25)[0], 0.1)       # halfway through a 0.5 s fade
     np.testing.assert_allclose(buf.sample(0.6)[0], 0.2)        # fully on the new chunk
@@ -79,7 +89,7 @@ def test_crossfade_starts_at_old_trajectory_and_ends_at_new():
 def test_remaining_reflects_horizon():
     buf = ChunkBuffer(TICK, crossfade_steps=0)
     assert buf.remaining_s(0.0) == 0.0
-    buf.merge(_chunk(np.zeros((10, 6)), dt=0.1, t_obs=0.0), now=0.2)
+    buf.merge(_chunk(np.zeros((10, 6)), dt=0.1, t_start=0.0), now=0.2, resets_before_obs=buf.resets)
     assert buf.remaining_s(0.2) == pytest.approx(0.7, abs=TICK)
 
 
@@ -161,6 +171,12 @@ def test_safety_refuses_nan_and_too_fast_tcp_before_sending():
     assert 'safety.max_tcp_speed_m_s' in describe(v)
 
 
+def test_safety_refuses_a_nan_gripper_target_like_a_nan_joint():
+    s = SafetyLayer(SafetyConfig(), TICK)
+    assert s.check_command(HOME, HOME, gripper=np.nan).reason == 'invalid_target'
+    assert s.check_command(HOME, HOME, gripper=0.5) is None
+
+
 def test_safety_tracking_and_step_report_in_words():
     s = SafetyLayer(SafetyConfig(max_tracking_error_deg=10), TICK)
     ahead = HOME + np.deg2rad([0, 0, 0, 0, 0, 12])
@@ -220,7 +236,7 @@ def test_mapping_absolute_delta_and_gripper_range():
     c = m.to_chunk(actions, _obs(), 0.1, {})
     np.testing.assert_allclose(c.q_targets[:, 0], HOME[0] + 0.1)
     np.testing.assert_allclose(c.gripper, [0.0, 0.5, 1.0])
-    assert c.t_obs == 1.5
+    assert c.t_start == 1.5
     c = ActionMapping('absolute').to_chunk(actions[:, :6], _obs(g=0.3), 0.1, {})
     np.testing.assert_allclose(c.q_targets[:, 0], 0.1)
     np.testing.assert_allclose(c.gripper, 0.3)         # no gripper column: hold the gripper

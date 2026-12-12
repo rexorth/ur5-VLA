@@ -13,7 +13,7 @@ One frame every 1/fps s, from the first to the last tick that sent a command:
     observation.images.<camera>    the latest frame captured at or before t, native resolution
     task                           the episode's prompt
 Action k is the target for the frame's own time, the same convention the control loop uses when
-it executes a chunk (step k is due at t_obs + k*dt). Feature names are the ones the LeRobot
+it executes a VLA's chunk (step k is due at t_start + k*dt, and it starts at its observation). Feature names are the ones the LeRobot
 adapter sends at inference, so a model trained on the dataset expects what this repo sends.
 
 --camera-set writes one dataset per set of cameras from the same episodes and frames, to compare

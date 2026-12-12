@@ -115,7 +115,8 @@ def scripted_episode(path, rate=125.0, cam_fps=30, ft_zeroed=True):
                 q_cmd=q_cmd, g_cmd=g_cmd, mode=np.ones(len(t), int), loop_dt=np.full(len(t), 1 / rate), ft=ft,
                 q_ref=q_cmd)   # rigid synthetic demo: reference == command
     path.mkdir(parents=True)
-    np.savez(path / TICKS, **{k: cols[k] for k in TICK_FIELDS})
+    # Recorded before ft_min/ft_max were logged: convert must read such episodes too.
+    np.savez(path / TICKS, **{k: cols[k] for k in TICK_FIELDS if k in cols})
     (path / META).write_text(json.dumps({'kind': 'demo', 'prompt': 'put the cube in the container',
                                          'outcome': {'label': 'success'},
                                          **({'ft_tare': {'q_deg': [0.0] * 6, 'drift': [0.0] * 6}} if ft_zeroed else {})}))

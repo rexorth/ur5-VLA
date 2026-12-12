@@ -97,6 +97,13 @@ class AxiaFTSensor(FTSensor):
         self._sum = np.zeros(6)
         self._n = 0
         self._last: np.ndarray | None = None    # the last mean handed out
+        # Window extremes (window_range): readings are averaged into bins of cfg.peak_bin_s, in
+        # sequence order, and the per-axis min and max of the bins kept until wrench() closes the
+        # window. _part holds a bin still filling.
+        self._part = np.zeros((0, 6))
+        self._wmin = np.full(6, np.inf)
+        self._wmax = np.full(6, -np.inf)
+        self._range_last: tuple[np.ndarray, np.ndarray] | None = None
         self._status = 0                # status bits seen since fault() last looked
         self._t_data = -np.inf          # when the last packet arrived
         self._rate = 0.0                # samples per second, measured
@@ -149,7 +156,42 @@ class AxiaFTSensor(FTSensor):
             if self._n:
                 self._last = self._sum / self._n
                 self._sum, self._n = np.zeros(6), 0
+                if np.all(np.isfinite(self._wmin)):
+                    self._range_last = (self._wmin.copy(), self._wmax.copy())
+                else:                   # no bin completed in this window: its mean is all there is
+                    self._range_last = (self._last.copy(), self._last.copy())
+                self._wmin, self._wmax = np.full(6, np.inf), np.full(6, -np.inf)
             return None if self._last is None else self._last.copy()
+
+    def wrench_last(self) -> np.ndarray | None:
+        with self._lock:
+            return None if self._last is None else self._last.copy()
+
+    def window_range(self) -> tuple[np.ndarray, np.ndarray] | None:
+        with self._lock:
+            r = self._range_last
+            return None if r is None else (r[0].copy(), r[1].copy())
+
+    def _bin_size(self) -> int:
+        """Readings per peak bin, from the measured rate (1 until a rate is known)."""
+        return max(1, round(self._rate * self.cfg.peak_bin_s)) if self._rate > 0 else 1
+
+    def _ingest(self, values: np.ndarray, status: int) -> None:
+        """Readings (n, 6) in N and N·m, in sequence order, and their status bits: into the running
+        mean, and averaged into peak bins whose per-axis extremes the window keeps."""
+        with self._lock:
+            self._sum += values.sum(axis=0)
+            self._n += len(values)
+            k = self._bin_size()
+            part = np.concatenate([self._part, values]) if len(self._part) else values
+            n_bins = len(part) // k
+            if n_bins:
+                bins = part[:n_bins * k].reshape(n_bins, k, 6).mean(axis=1)
+                self._wmin = np.minimum(self._wmin, bins.min(axis=0))
+                self._wmax = np.maximum(self._wmax, bins.max(axis=0))
+            self._part = part[n_bins * k:]
+            self._status |= status
+            self._t_data = time.monotonic()
 
     def fault(self) -> str | None:
         if self._error is not None:
@@ -293,11 +335,7 @@ class AxiaFTSensor(FTSensor):
                         self.dropped += gap
                 prev_seq = seq
                 status |= st
-            with self._lock:
-                self._sum += counts.sum(axis=0) * self._scale
-                self._n += len(records)
-                self._status |= status
-                self._t_data = time.monotonic()
+            self._ingest(counts * self._scale, status)
             n_rate += len(records)
             if self._t_data - t_rate >= 1.0:
                 self._rate, t_rate, n_rate = n_rate / (self._t_data - t_rate), self._t_data, 0

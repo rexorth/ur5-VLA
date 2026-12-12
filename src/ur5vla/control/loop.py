@@ -19,6 +19,14 @@ What stops the arm:
 If the buffer runs dry without tripping either, the last target is re-sent: the arm settles on
 it and stays in servo mode until the next chunk or the watchdog.
 
+A backend may add its own checks for its task (PolicyBackend.guards(), e.g. clearance from an
+obstacle it knows); they join the SafetyLayer and stop the arm like any of its limits.
+
+Shadow mode (`run --shadow`): everything runs -- sensors, policy, chunk merging, every safety check
+-- but no servoJ and no gripper command is sent, so the arm stays where it is while the commands it
+would have been given are recorded as q_cmd / g_cmd. The tracking check is skipped (the arm is not
+meant to follow), and a violation still ends the episode, to show what would have stopped it.
+
 Compliance (optional): with an AdmittanceController the executed command is the policy's joint
 target plus a force-driven yield offset -- the same spring used in teleop and demo recording
 (control/compliance.py) -- so the arm gives to contact instead of pushing rigidly to the target,
@@ -45,7 +53,7 @@ from ..config import RunConfig
 from ..policy.base import PolicyBackend, PolicyDone
 from ..recording import EpisodeRecorder
 from ..robot.arm import Arm, ArmError
-from ..robot.ft_sensor import FTSensor, NoFTSensor
+from ..robot.ft_sensor import FTSensor, NoFTSensor, ToolWeight, ft_window
 from ..robot.gripper import Gripper
 from ..types import Observation, PolicyInfo, RobotState
 from .chunks import ChunkBuffer
@@ -56,7 +64,8 @@ log = logging.getLogger(__name__)
 # The SafetyLayer violations that `run --on-violation` can relax in an eval run: our own command
 # and force/torque limits. Everything else -- the e-stop, the robot's own stops, link/data loss,
 # gripper and F/T faults -- is absent here and so always ends the episode, whatever the mode.
-SOFT_VIOLATIONS = frozenset({'force', 'torque', 'torque_estimate', 'invalid_target',
+SOFT_VIOLATIONS = frozenset({'force', 'torque', 'torque_estimate', 'contact_force', 'contact_torque',
+                             'invalid_target',
                              'joint_limit', 'step', 'tcp_speed', 'workspace', 'tracking'})
 # A NaN/inf target can never be sent to servoJ, so 'ignore' cannot drive on it: it holds instead.
 UNSENDABLE = frozenset({'invalid_target'})
@@ -85,7 +94,7 @@ class EpisodeResult:
 class ControlLoop:
     def __init__(self, cfg: RunConfig, arm: Arm, gripper: Gripper, cameras: dict[str, CameraSource],
                  backend: PolicyBackend, policy_info: PolicyInfo, ft_sensor: FTSensor | None = None,
-                 compliance=None, on_violation: str = 'stop'):
+                 compliance=None, on_violation: str = 'stop', shadow: bool = False):
         missing = set(policy_info.cameras) - set(cameras)
         if missing:
             raise ValueError(f'policy wants camera(s) {sorted(missing)} that are not configured')
@@ -103,10 +112,15 @@ class ControlLoop:
         # limits (SOFT_VIOLATIONS) servoStop-and-continue, or drive on through -- see _relax. The
         # e-stop, the robot's own stops and hardware faults always end it. Eval use only.
         self.on_violation = on_violation
+        # Shadow: compute and record every command, send none (see the module docstring).
+        self.shadow = shadow
+        if shadow and compliance is not None:
+            raise ValueError('shadow mode moves nothing, so it cannot run the compliance spring')
         self.cameras = cameras
         self.backend = backend
         self.policy_info = policy_info
-        self.safety = SafetyLayer(cfg.safety, cfg.robot.period_s)
+        self.safety = SafetyLayer(cfg.safety, cfg.robot.period_s, tool=ToolWeight.from_config(cfg.ft_sensor),
+                                  guards=backend.guards())
         self.buffer = ChunkBuffer(cfg.robot.period_s, cfg.control.crossfade_steps)
         self.estop = threading.Event()          # software e-stop: set from any thread
         self.end_request = threading.Event()    # operator ends the episode normally
@@ -192,7 +206,26 @@ class ControlLoop:
         state.gripper = self.gripper.position()
         state.ft = self.ft.wrench()
         state.ft_range = self.ft.rated_range()
+        if (window := ft_window(self.ft, state.ft)) is not None:
+            state.ft_min, state.ft_max = window
         return state
+
+    def _accumulate(self, state: RobotState) -> None:
+        """Fold this tick's F/T extremes into the window the next observation takes."""
+        if state.ft_min is None or state.ft_max is None:
+            return
+        with self._window_lock:
+            if self._win_min is None:
+                self._win_min, self._win_max = state.ft_min.copy(), state.ft_max.copy()
+            else:
+                np.minimum(self._win_min, state.ft_min, out=self._win_min)
+                np.maximum(self._win_max, state.ft_max, out=self._win_max)
+
+    def _take_window(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        with self._window_lock:
+            out = self._win_min, self._win_max
+            self._win_min = self._win_max = None
+        return out
 
     def _reset_episode_state(self) -> None:
         self._done = threading.Event()
@@ -208,6 +241,9 @@ class ControlLoop:
         self._overruns = 0
         self._recorder: EpisodeRecorder | None = None
         self._last_relaxed_cause = None     # de-dupe the per-tick "relaxed a soft violation" log
+        self._window_lock = threading.Lock()
+        self._win_min: np.ndarray | None = None
+        self._win_max: np.ndarray | None = None
 
     def _end(self, reason: str, detail: dict[str, Any] | None = None) -> None:
         with self._end_lock:
@@ -235,6 +271,7 @@ class ControlLoop:
                 now = time.monotonic()
                 state = self._read_state()
                 self._state = state
+                self._accumulate(state)
                 loop_dt = np.nan if t_prev is None else now - t_prev
                 t_prev = now
                 if loop_dt > 1.5 * period:
@@ -275,7 +312,8 @@ class ControlLoop:
                             # it (otherwise it is the command we already validated and sent last tick).
                             if target is not None or self.compliance is not None:
                                 ref = q_cmd if mode == Mode.SERVO else state.q
-                                cmd_violation = self.safety.check_command(q_exec, ref, state.q)
+                                cmd_violation = self.safety.check_command(
+                                    q_exec, ref, None if self.shadow else state.q, gripper=g_next)
                                 if cmd_violation is not None and self._relax(cmd_violation) == 'drive':
                                     self._log_relaxed(cmd_violation)    # 'ignore': send q_exec anyway
                                     relaxed = True
@@ -289,13 +327,14 @@ class ControlLoop:
                     self._log_relaxed(violation)
                     relaxed, hold_reason, violation = True, hold_reason or 'violation', None
                 if violation is not None:
-                    if mode == Mode.SERVO:
+                    if mode == Mode.SERVO and not self.shadow:
                         self.arm.servo_stop()
                     mode = Mode.STOPPED
                     self._stop(violation)
                 elif hold_reason is not None:
                     if mode == Mode.SERVO:
-                        self.arm.servo_stop()
+                        if not self.shadow:
+                            self.arm.servo_stop()
                         self.buffer.reset(state.q, state.gripper)
                         self._holds += 1
                         mode = Mode.HOLD
@@ -306,22 +345,25 @@ class ControlLoop:
                     if target is not None and mode == Mode.HOLD:
                         rec.log_event('resume')
                     try:
-                        self.arm.servo_j(q_exec)
+                        if not self.shadow:
+                            self.arm.servo_j(q_exec)
                     except ArmError:
                         violation = self.safety.refusal(self.arm.read_state())
                         mode = Mode.STOPPED
                         self._stop(violation)
                     else:
                         q_cmd, g_cmd = q_exec, g_next
-                        self.gripper.command(g_cmd)
                         mode, sent = Mode.SERVO, q_cmd
+                        if not self.shadow:
+                            self.gripper.command(g_cmd)
 
                 if not relaxed:
                     self._last_relaxed_cause = None     # re-log a soft violation if it recurs
 
                 rec.log_tick(now, state.q, state.qd, state.tcp_pose, state.wrench, state.gripper,
                              sent, g_cmd if sent is not None else None, int(mode), loop_dt, state.ft,
-                             q_ref if sent is not None else None)   # reference behind q_cmd; q_cmd - q_ref = spring
+                             q_ref if sent is not None else None,   # reference behind q_cmd; q_cmd - q_ref = spring
+                             state.ft_min, state.ft_max)
                 if mode == Mode.STOPPED:
                     return
                 self.arm.wait_period(token)
@@ -329,7 +371,7 @@ class ControlLoop:
             log.exception('execution thread failed')
             self._end('error', {'error': repr(exc)})
         finally:
-            if mode == Mode.SERVO:
+            if mode == Mode.SERVO and not self.shadow:
                 try:
                     self.arm.servo_stop()
                 except Exception:
@@ -369,7 +411,8 @@ class ControlLoop:
 
     # ---- inference thread ----
 
-    def _build_observation(self, prompt: str, now: float) -> tuple[Observation | None, dict[str, Any]]:
+    def _build_observation(self, prompt: str, now: float,
+                           held: bool = False) -> tuple[Observation | None, dict[str, Any]]:
         state = self._state
         if state is None:
             return None, {'why': 'no robot state'}
@@ -383,16 +426,14 @@ class ControlLoop:
             images[cam] = frame
         wrench = None if state.wrench is None else state.wrench.copy()
         ft = None if state.ft is None else np.asarray(state.ft, dtype=float).copy()
-        return Observation(images, state.q.copy(), state.gripper, wrench, prompt, state.t, ft), {}
+        ft_min, ft_max = self._take_window()
+        if ft_min is None and state.ft_min is not None:     # outside an episode: this tick's own
+            ft_min, ft_max = state.ft_min.copy(), state.ft_max.copy()
+        return Observation(images, state.q.copy(), state.gripper, wrench, prompt, state.t, ft,
+                           qd=None if state.qd is None else state.qd.copy(),
+                           ft_min=ft_min, ft_max=ft_max, held=held), {}
 
     def _expected_gap(self, chunk_s: float, infer_s: float) -> float:
-        """When the next chunk should land after this one.
-
-        A chunk's trajectory ends at its t_obs + chunk_s, so the next request goes out
-        (1 - refill_fraction) * chunk_s after the previous one: latency shifts arrivals but not
-        their spacing. Unless latency exceeds the refill lead, in which case requests go out
-        back to back and the gap is the latency itself.
-        """
         return max((1 - self.cfg.control.refill_fraction) * chunk_s, infer_s)
 
     def _watchdog_window(self, chunk_s: float, infer_s: float) -> float:
@@ -440,6 +481,7 @@ class ControlLoop:
         refill = self.cfg.control.refill_fraction
         chunk_s: float | None = None
         errors_in_a_row = 0
+        last_accepted_resets = self.buffer.resets
         while running.is_set():
             now = time.monotonic()
             remaining = self.buffer.remaining_s(now)
@@ -447,7 +489,8 @@ class ControlLoop:
             if remaining > threshold:
                 time.sleep(min(remaining - threshold, 0.005))
                 continue
-            obs, why = self._build_observation(prompt, now)
+            resets = self.buffer.resets
+            obs, why = self._build_observation(prompt, now, held=resets != last_accepted_resets)
             if obs is None:
                 if not self._stale.is_set():
                     self._stale.set()
@@ -483,18 +526,18 @@ class ControlLoop:
             # trajectory under the old deadline; put it back if the chunk is rejected.
             prev_deadline = self._watchdog_deadline
             self._watchdog_deadline = t_recv + self._watchdog_window(new_s, t_recv - t_req)
-            res = self.buffer.merge(chunk, t_recv)
+            res = self.buffer.merge(chunk, t_recv, resets)
             if res.accepted:
                 if chunk_s is None:
                     self._check_timing(new_s, t_recv - t_req)
-                chunk_s = new_s
+                chunk_s, last_accepted_resets = new_s, resets
             else:
                 self._watchdog_deadline = prev_deadline
             self._latencies.append(t_recv - obs.t)
             rec.log_chunk({
-                't_obs': obs.t, 't_request': t_req, 't_received': t_recv,
+                't_obs': obs.t, 't_start': chunk.t_start, 't_request': t_req, 't_received': t_recv,
                 'latency_s': t_recv - obs.t, 'infer_s': t_recv - t_req,
-                'accepted': res.accepted, 'skipped_steps': res.skipped_steps,
+                'accepted': res.accepted, 'refused': res.refused, 'skipped_steps': res.skipped_steps,
                 'dt': chunk.dt, 'q_targets': chunk.q_targets, 'gripper': chunk.gripper,
                 'obs_q': obs.q, 'obs_gripper': obs.gripper,
                 'frames': {c: {'seq': f.seq, 't_capture': f.t_capture} for c, f in obs.images.items()},

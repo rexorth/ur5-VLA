@@ -35,6 +35,8 @@ class ReplayConfig:
 
 
 class ReplayBackend(PolicyBackend):
+    needs_prompt = False
+
     def __init__(self, **params):
         self.cfg = from_dict(ReplayConfig, params, 'policy (replay)')
         self._chunks: list[dict] = []

@@ -8,7 +8,7 @@ normalisation; each server applies its own checkpoint's stats.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -23,6 +23,27 @@ class PolicyDone(Exception):
 
 
 class PolicyBackend(ABC):
+    """What every backend implements: connect, infer, reset, close. The rest has defaults.
+
+    Order of calls: attach(ctx) once, then connect(); guards() once, when the control loop is built;
+    then per episode reset() and infer() at the policy's rate. A backend may be imported from
+    outside this package (`backend: package.module:Class` in the policy file).
+    """
+
+    # Whether `ur5vla run` must be given a prompt (--prompt or `prompt:`): False for a backend that
+    # takes no language input.
+    needs_prompt: bool = True
+
+    def attach(self, ctx: BackendContext) -> None:
+        """What the run knows and an Observation does not carry: the config, the cameras'
+        intrinsics. Called once before connect(). Default: nothing to take."""
+
+    def guards(self) -> list:
+        """Extra safety checks for this backend's task: callables joints (6,) -> Violation | None
+        (control.safety.Guard), checked every tick on the measured joints and on every target by the
+        SafetyLayer, whatever the backend commands. Called once, after connect(). Default: none."""
+        return []
+
     @abstractmethod
     def connect(self) -> PolicyInfo: ...    # handshake, chunk length, expected cameras
 
@@ -34,6 +55,13 @@ class PolicyBackend(ABC):
 
     @abstractmethod
     def close(self) -> None: ...
+
+
+@dataclass
+class BackendContext:
+    """Handed to PolicyBackend.attach(): the run's config and what its cameras report."""
+    cfg: Any                                # config.RunConfig
+    intrinsics: dict[str, Any] = field(default_factory=dict)   # camera name -> CameraIntrinsics | None
 
 
 @dataclass

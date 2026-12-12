@@ -399,8 +399,9 @@ names and unit conversion; the server applies its own checkpoint's normalisation
   `close()`. A backend with nothing more to give raises `PolicyDone`, which ends the episode as
   `policy_done`.
 - **One output form.** Every `ActionChunk` holds absolute joint targets in radians (H×6), a gripper
-  value per step (0 open … 1 closed), the step spacing `dt`, and `t_obs`, the time of the
-  observation it answers.
+  value per step (0 open … 1 closed), the step spacing `dt`, and `t_start`, when step 0 is due:
+  the time of the observation it answers, or for the door policy, whose steps run on from its last
+  target, when the chunk was made.
 - **What a checkpoint must output:** this robot's joint positions in its joint order
   (shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3), then the gripper; absolute, or
   offsets from the observed joints with `action_mode: delta`. If it doesn't, `policy-check` shows
@@ -525,10 +526,13 @@ watches for the end. Tuned by `control:` and `safety:`.
 `control/chunks.py`. The trajectory the execution thread follows, and how each new chunk is merged
 into it. The same merge runs for every backend.
 
-- **Timing.** Chunk step k is the target for `t_obs + k × dt`, the time of the observation it
-  answers plus k steps.
+- **Timing.** Chunk step k is the target for `t_start + k × dt`.
 - **Trim.** Steps already due when the chunk arrives were due while inference ran; they are
-  dropped. A chunk entirely in the past is rejected.
+  dropped. A chunk entirely in the past is refused (`late`).
+- **Held since.** A chunk whose observation came before a hold is refused (`reset`): the inference
+  thread reads `resets` before the observation and passes it to `merge`. Observations carry `held`
+  while the count differs from the one behind the last accepted chunk, so a backend that continues
+  from its own targets restarts from the arm.
 - **Resample.** The rest is interpolated linearly in joint space onto the 8 ms tick, so a 15 Hz
   policy still gets a 125 Hz servoJ stream.
 - **Crossfade.** From the current trajectory into the new one, with a weight ramping from 0 to 1

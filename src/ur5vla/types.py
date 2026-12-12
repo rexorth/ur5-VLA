@@ -101,6 +101,11 @@ class RobotState:
     # (6,) the F/T sensor's rated range per axis (what it can read before it saturates), N / N·m.
     # None without a sensor. Used to tell when a torque axis is saturated (ft_limit_nm_estimate).
     ft_range: np.ndarray | None = None
+    # (6,) each: the per-axis minimum and maximum, over the F/T sensor's readings that went into `ft`
+    # (their mean), of those readings averaged into ft_sensor.peak_bin_s bins, so a peak between
+    # ticks is not averaged away. None without a sensor.
+    ft_min: np.ndarray | None = None
+    ft_max: np.ndarray | None = None
 
     @property
     def contact_wrench(self) -> np.ndarray | None:
@@ -128,6 +133,15 @@ class Observation:
     prompt: str
     t: float                        # when the robot state in it was read
     ft: np.ndarray | None = None    # the F/T sensor, from its zero at the calibration pose; None without one
+    qd: np.ndarray | None = None    # (6,) measured joint velocities, rad/s, read with q
+    # (6,) each: the per-axis minimum and maximum of the F/T sensor's binned readings (RobotState.ft_min
+    # and ft_max) over every tick since the previous observation of the episode (the first: since it
+    # started). None without a sensor.
+    ft_min: np.ndarray | None = None
+    ft_max: np.ndarray | None = None
+    # The arm was held since the observation behind the last accepted chunk, so it is no longer heading
+    # where that chunk said: a backend integrating its own target restarts it from q.
+    held: bool = False
 
 
 @dataclass
@@ -135,7 +149,7 @@ class ActionChunk:
     q_targets: np.ndarray           # (H, 6) absolute joint targets, rad
     gripper: np.ndarray             # (H,) 0 open .. 1 closed
     dt: float                       # spacing between steps, s
-    t_obs: float                    # timestamp of the observation it came from
+    t_start: float                  # when step 0 is due, host monotonic s
     info: dict[str, Any] = field(default_factory=dict)  # backend timing etc., logged as-is
 
     def __post_init__(self):

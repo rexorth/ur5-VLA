@@ -41,7 +41,7 @@ import numpy as np
 
 from ..config import RunConfig, TeleopConfig
 from ..robot.arm import Arm, ArmError
-from ..robot.ft_sensor import FTSensor, NoFTSensor
+from ..robot.ft_sensor import FTSensor, NoFTSensor, ToolWeight, ft_window
 from ..robot.gripper import Gripper
 from ..robot.kinematics import fk, jacobian
 from ..types import RobotState
@@ -223,7 +223,7 @@ class TeleopSession:
         # A held key (keys.HeldKey) that creeps the arm toward the leader to recover from a stop or
         # a lost arm; only for a leader input (it has nudge()/nudge_gripper()).
         self.nudge_key = nudge_key if hasattr(self.input, 'nudge') else None
-        self.safety = SafetyLayer(cfg.safety, cfg.robot.period_s)
+        self.safety = SafetyLayer(cfg.safety, cfg.robot.period_s, tool=ToolWeight.from_config(cfg.ft_sensor))
         # For display, written by the execution thread:
         self.state: RobotState | None = None     # the latest robot state
         self.target: np.ndarray | None = None    # the joint target sent last; None while paused
@@ -287,6 +287,8 @@ class TeleopSession:
         state.gripper = self.gripper.position()
         state.ft = self.ft.wrench()
         state.ft_range = self.ft.rated_range()
+        if (window := ft_window(self.ft, state.ft)) is not None:
+            state.ft_min, state.ft_max = window
         return state
 
     def _device_fault(self) -> Violation | None:

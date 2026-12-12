@@ -157,12 +157,79 @@ class SlowAfterFirst(PolicyBackend):
 
 
 def test_watchdog_holds_then_resumes(tmp_path):
-    result, ep, _ = run(tmp_path, {}, SlowAfterFirst(), seconds=2.8)
+    result, ep, _ = run(tmp_path, {}, SlowAfterFirst(), seconds=4.2)
     hold = [e for e in read_jsonl(ep / EVENTS) if e['kind'] == 'hold']
     assert hold and hold[0]['reason'] == 'watchdog'
-    assert 0.6 < hold[0]['t'] - read_jsonl(ep / CHUNKS)[0]['t_received'] < 0.9
-    assert 'resume' in events(ep)
+    chunks = read_jsonl(ep / CHUNKS)
+    assert 0.6 < hold[0]['t'] - chunks[0]['t_received'] < 0.9
+    assert chunks[1]['refused'] == 'reset'
+    assert chunks[2]['accepted'] and 'resume' in events(ep)
     assert result.end_reason == 'timeout'
+
+
+class BlockingCamera(ThreadedCamera):
+    def __init__(self, name):
+        super().__init__(name)
+        self._seq, self.armed = 0, False
+
+    def _open(self):
+        pass
+
+    def _grab(self):
+        time.sleep(1 / 30)
+        self._seq += 1
+        return Frame(np.zeros((48, 64, 3), np.uint8), None, time.monotonic(), self._seq)
+
+    def _close(self):
+        pass
+
+    def latest(self):
+        if self.armed and threading.current_thread().name == 'infer':
+            self.armed = False
+            time.sleep(0.6)
+        return super().latest()
+
+
+class ChainBackend(PolicyBackend):
+    def __init__(self, camera=None):
+        self.camera = camera
+        self.reset()
+
+    def connect(self):
+        return PolicyInfo('chain', 4, 0.1, [] if self.camera is None else ['base'])
+
+    def reset(self):
+        self.n, self.q = 0, None
+
+    def infer(self, obs):
+        self.n += 1
+        if self.n == 8:
+            if self.camera is None:
+                time.sleep(0.6)
+            else:
+                self.camera.armed = True
+        if self.q is None or obs.held:
+            self.q = obs.q.copy()
+        q_from = self.q.copy()
+        self.q[5] += 0.15 if (self.n // 5) % 2 == 0 else -0.15
+        return ActionChunk(np.stack([q_from, self.q, self.q, self.q]), np.zeros(4), 0.1, time.monotonic(),
+                           {'held': obs.held})
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize('slow', ['inference', 'observation'])
+def test_a_chunk_from_before_a_hold_never_resumes_the_arm(tmp_path, slow):
+    camera = BlockingCamera('base') if slow == 'observation' else None
+    result, ep, _ = run(tmp_path, {'base': {'type': 'synthetic'}} if camera else {}, ChainBackend(camera),
+                        seconds=2.5, cameras={'base': camera} if camera else None,
+                        control={'crossfade_steps': 0})
+    assert result.end_reason == 'timeout' and result.holds == 1
+    chunks = read_jsonl(ep / CHUNKS)
+    refused = [i for i, c in enumerate(chunks) if not c['accepted']]
+    assert len(refused) == 1 and chunks[refused[0]]['refused'] == 'reset'
+    assert chunks[refused[0] + 1]['info']['held']
 
 
 class HangsOnThirdCall(PolicyBackend):
@@ -360,3 +427,60 @@ def test_jump_ignore_sends_the_command_anyway(tmp_path):
     assert arm.n_servo > 0                            # driven through our step limit
     assert np.ptp(np.load(ep / TICKS)['q'][:, 0]) > 0.05      # joint 0 actually jumped
     assert 'violation_relaxed' in events(ep)
+
+
+class CallLogArm(SimArm):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.calls = []
+
+    def servo_j(self, q):
+        super().servo_j(q)
+        self.calls.append('servo_j')
+
+    def servo_stop(self):
+        self.calls.append('servo_stop')
+        return super().servo_stop()
+
+
+class FailingGripper(NoGripper):
+    def command(self, g):
+        raise RuntimeError('gripper command failed')
+
+
+def test_gripper_failure_after_servoj_still_ends_in_servostop(tmp_path):
+    arm = CallLogArm(config_mod.parse({'robot': {'dry_run': True}, 'cameras': {}, 'policy': {}}).robot)
+    result, _, _ = run(tmp_path, {}, HoldBackend(), gripper=FailingGripper(), arm=arm)
+    assert result.end_reason == 'error', result
+    assert 'servo_j' in arm.calls and arm.calls[-1] == 'servo_stop', arm.calls
+
+
+class NanGripperBackend(HoldBackend):
+    def infer(self, obs):
+        chunk = super().infer(obs)
+        chunk.gripper[2] = np.nan
+        return chunk
+
+
+class LogGripper(NoGripper):
+    def __init__(self):
+        self.commands = []
+
+    def command(self, g):
+        self.commands.append(g)
+
+
+def test_nan_gripper_target_stops_the_episode_before_reaching_the_gripper(tmp_path):
+    gripper = LogGripper()
+    result, _, _ = run(tmp_path, {}, NanGripperBackend(), gripper=gripper)
+    assert result.end_reason == 'safety' and result.detail['violation'] == 'invalid_target', result
+    assert gripper.commands and np.all(np.isfinite(gripper.commands)), gripper.commands
+
+
+def test_nan_gripper_target_ignore_holds_and_keeps_running(tmp_path):
+    gripper = LogGripper()
+    result, ep, _ = run(tmp_path, {}, NanGripperBackend(), gripper=gripper, on_violation='ignore',
+                        seconds=1.0)
+    assert result.end_reason == 'timeout', result
+    assert gripper.commands and np.all(np.isfinite(gripper.commands)), gripper.commands
+    assert 'violation' in [e['reason'] for e in read_jsonl(ep / EVENTS) if e['kind'] == 'hold']
