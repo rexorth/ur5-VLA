@@ -57,27 +57,7 @@ check_evidence_dir() {
 
 guard_config() {  # guard_config <venv> <ur5vla args...>: refuse anything that is not a pure dry run
   local venv=$1; shift
-  "$venv/bin/python" - "$@" <<'PY'
-import sys
-from ur5vla import config as C
-args = sys.argv[1:]
-def opt(*names):
-    for i, a in enumerate(args):
-        if a in names and i + 1 < len(args):
-            return args[i + 1]
-cfg_path = opt('-c', '--config')
-if cfg_path is None:
-    sys.exit('ur5v: give -c <evidence dir>/dry.yaml (or door_dry.yaml): the default config is the real cell')
-cfg = C.load(cfg_path, opt('-p', '--policy'))
-bad = []
-if not (cfg.robot.dry_run or '--dry-run' in args):
-    bad.append('robot.dry_run is off')
-for name, cam in cfg.cameras.items():
-    if cam.get('type') != 'synthetic':
-        bad.append(f'camera {name!r} is {cam.get("type")!r}, not synthetic')
-if bad:
-    sys.exit('ur5v: refusing, this would reach real hardware: ' + '; '.join(bad))
-PY
+  "$venv/bin/python" "$REPO/.claude/skills/verify/scripts/guard_config.py" "$@"
 }
 
 cmd=${1:-help}; shift || true
