@@ -79,8 +79,8 @@ def test_each_camera_set_gets_its_own_dataset_from_the_same_frames(three_camera_
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     root = tmp_path / 'sets'
     assert convert_main([str(three_camera_episode.dir), '--repo-id', 'local/cube', '--root', str(root),
-                         '--fps', '15', '--images', '--camera-set', 'front=base,wrist',
-                         '--camera-set', 'both=base,wrist,side']) == 0
+                         '--fps', '15', '--gripper-source', 'command', '--images',
+                         '--camera-set', 'front=base,wrist', '--camera-set', 'both=base,wrist,side']) == 0
     front = LeRobotDataset('local/cube_front', root=root / 'front')
     both = LeRobotDataset('local/cube_both', root=root / 'both')
     images = lambda ds: [k for k in ds.meta.features if k.startswith('observation.images.')]  # noqa: E731
@@ -104,7 +104,7 @@ def test_camera_set_mistakes_stop_before_anything_is_written(three_camera_episod
                                                              message):
     root = tmp_path / 'sets'
     assert convert_main([str(three_camera_episode.dir), '--repo-id', 'local/x', '--root', str(root),
-                         '--fps', '15', *args]) == 2
+                         '--fps', '15', '--gripper-source', 'command', *args]) == 2
     assert message in capsys.readouterr().err and not root.exists()
 
 
@@ -112,5 +112,6 @@ def test_camera_sets_never_overwrite_a_dataset(three_camera_episode, tmp_path, c
     root = tmp_path / 'sets'
     (root / 'side').mkdir(parents=True)
     assert convert_main([str(three_camera_episode.dir), '--repo-id', 'local/x', '--root', str(root), '--fps', '15',
-                         '--camera-set', 'front=base,wrist', '--camera-set', 'side=side,wrist']) == 2
+                         '--gripper-source', 'command', '--camera-set', 'front=base,wrist',
+                         '--camera-set', 'side=side,wrist']) == 2
     assert 'already exist' in capsys.readouterr().err and not (root / 'front').exists()

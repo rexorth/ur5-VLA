@@ -74,8 +74,7 @@ $V exec   $E [--lerobot] [--timeout S] [--label L] -- <command...>   # scripts, 
 Concrete recipes are in [features/](features/README.md); start with its README.
 
 Complementary, not a substitute: `$V exec $E --label pytest -- python -m pytest -q` (unit tests;
-`--lerobot` adds the door tests' torch paths). The 5 `tests/test_camera_sets.py` failures were
-pre-existing on 2026-12-10 (`convert` requires `--gripper-source`).
+`--lerobot` adds the door tests' torch paths).
 
 ## Evidence
 
