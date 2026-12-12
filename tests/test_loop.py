@@ -191,6 +191,11 @@ class BlockingCamera(ThreadedCamera):
 
 
 class ChainBackend(PolicyBackend):
+    """Shaped like the door chain: each chunk runs wrist 3 from its last target to the next and holds
+    there, restarting from the arm only on a held observation. Call 8 is slow (inference or its
+    camera). 0.05 rad a 0.1 s step (29 deg/s): a tick has to run ~40 ms late under CPU load to cover
+    max_step_rad (0.02); at 0.15 rad one 13-18 ms tick did, and the run ended on `step` (#9). The test
+    reads the refused chunk from chunks.jsonl, so it doesn't need the stale chunk to trip a limit."""
     def __init__(self, camera=None):
         self.camera = camera
         self.reset()
@@ -211,7 +216,7 @@ class ChainBackend(PolicyBackend):
         if self.q is None or obs.held:
             self.q = obs.q.copy()
         q_from = self.q.copy()
-        self.q[5] += 0.15 if (self.n // 5) % 2 == 0 else -0.15
+        self.q[5] += 0.05 if (self.n // 5) % 2 == 0 else -0.05
         return ActionChunk(np.stack([q_from, self.q, self.q, self.q]), np.zeros(4), 0.1, time.monotonic(),
                            {'held': obs.held})
 
