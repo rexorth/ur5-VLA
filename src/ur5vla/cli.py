@@ -58,7 +58,8 @@ from .perception.handeye import CalibrationError
 from .perception.tags import TagError
 from .recording import EpisodeRecorder
 from .skills.pickplace import SkillError
-from .robot import ArmError, RobotNotReady, make_arm, make_ft_sensor, make_gripper
+from .robot import ArmError, RobotNotReady, make_arm, make_ft_sensor, make_gripper, make_io
+from .robot.io import LEGEND as IO_LEGEND, SETTABLE_HELP as IO_SETTABLE, parse_setting
 from .robot.kinematics import tool_point
 from .types import ROBOT_MODES, SAFETY_MODES
 
@@ -829,6 +830,51 @@ def cmd_gripper(args) -> int:
     finally:
         gripper.close()
     return 0
+
+
+def cmd_io(args) -> int:
+    """The controller's I/O, as the pendant's I/O tab shows it. Reading takes no control of the
+    arm and needs no control script, so it runs alongside anything else, even with the arm
+    powered off. Watching prints only when a line CHANGES: a quiet cell prints nothing."""
+    cfg = _load(args)
+    try:
+        settings = [parse_setting(s) for s in (args.set or [])]
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    io = make_io(cfg.robot, cfg.robot.dry_run)
+    try:
+        io.connect(read_only=not settings)
+    except ArmError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    try:
+        print(IO_LEGEND)
+        before = io.read()
+        print(before.text(), flush=True)
+        for s in settings:
+            io.apply(s)
+        if settings:
+            time.sleep(0.1)                 # let the controller apply it and report it back
+            print(io.read().text(before), flush=True)
+            if not args.hold:
+                return 0
+        elif args.once:
+            return 0
+        prev = io.read()
+        while True:
+            time.sleep(args.interval)
+            now = io.read()
+            if now.changed(prev):
+                print(now.text(prev), flush=True)
+                prev = now
+    except ArmError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        io.close()
 
 
 def cmd_cameras(args) -> int:
@@ -2268,6 +2314,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--activate', action='store_true',
                    help='activate if needed (the fingers open and close fully). Moves also activate. '
                         'With no option: watch the status, read-only')
+    p = add('io', cmd_io, dry=True)
+    p.add_argument('--set', action='append', metavar='NAME=VALUE',
+                   help=f'drive an output, then exit: {IO_SETTABLE}. Repeat for several, applied '
+                        'in order. With no --set the connection is read-only and nothing can be '
+                        'written by accident')
+    p.add_argument('--hold', action='store_true',
+                   help='after --set, keep the connection open and go on watching until Ctrl-C, '
+                        'instead of exiting')
+    p.add_argument('--once', action='store_true', help='print the state once and exit')
+    p.add_argument('--interval', type=float, default=0.05,
+                   help='seconds between reads while watching (default: 0.05). A line prints only '
+                        'when a line changes, so a pulse shorter than this can be missed')
     p = add('policy-check', cmd_policy_check, policy=True, dry=True)
     p.add_argument('-n', type=int, default=5, help='number of inferences')
     p = add('run', cmd_run, policy=True, dry=True, view=True)

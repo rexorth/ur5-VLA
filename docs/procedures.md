@@ -578,6 +578,48 @@ removed, so re-tare (`ur5vla prepare`) every so often, and after the sensor warm
 doesn't; it warns if the sensor hasn't been zeroed since it powered up
 ([architecture.md](architecture.md#ft-sensor)).
 
+### 3.11 Controller I/O
+
+The control box's digital and analog I/O, under the pendant's own names, without the pendant:
+
+```bash
+ur5vla io -c configs/cell.yaml                          # watch: a line prints only when one changes
+ur5vla io -c configs/cell.yaml --once                   # print the state once
+ur5vla io -c configs/cell.yaml --set DO0=1              # drive an output, then exit
+ur5vla io -c configs/cell.yaml --set AO0=2.5V --hold    # drive it and stay, watching, until Ctrl-C
+```
+
+| Option | Meaning |
+|---|---|
+| (none) | Read-only. Prints the first reading, then one line whenever a line changes, until Ctrl-C. A quiet cell prints nothing. |
+| `--once` | Print the state once and exit |
+| `--set NAME=VALUE` | Drive an output: `DO0`-`DO7`, `CO0`-`CO7`, `TO0`-`TO1` (`1/0`, `on/off`, `high/low`) or `AO0`-`AO1` (`2.5V`, or `12mA` where the pendant has that output in current mode). Repeat for several, applied in order. |
+| `--hold` | After `--set`, stay connected and go on watching instead of exiting |
+| `--interval S` | Seconds between reads while watching (default 0.05) |
+| `--dry-run` | Simulated I/O: inputs stay low, outputs hold whatever was set |
+
+The names are the pendant's own: `DI`/`DO` standard, `CI`/`CO` configurable, `TI`/`TO` tool,
+`AI`/`AO` analog. A bad `--set` is refused before anything connects. Without `--set` the write
+interface is never opened at all, so watching cannot write by accident.
+
+Reading uses RTDE's own output fields and writing its input registers, both of which the controller
+handles itself, so **no control script is uploaded and none has to be running**. `io` takes no
+control of the arm: it runs alongside a `run` that already has it, and alongside an External Control
+program on the pendant. It also works with the **arm powered off**, since the control box powers the
+standard and configurable I/O — a quick way to check a sensor's wiring before initialising. The tool
+connector is on the arm, so `TI`/`TO` stay low until the arm is on.
+
+**Analog is asymmetric, and that is the controller's doing rather than ours.** A reading comes back
+in volts (or milliamps, where that output is in current mode) while a command is a *fraction* of the
+span. `io` converts, so you type the domain: `--set AO0=2.5V` goes out as 0.25 and reads back as
+2.5. Nothing in RTDE reports which domain an output is in, so say `mA` explicitly when it is one.
+
+A pulse shorter than `--interval` can pass between two reads unseen; lower it to catch a fast one.
+Whether an output stays raised after `io` exits is the controller's business and not ours — check it
+once on a line you know, and use `--hold` where it must be held for certain.
+
+> `--set` drives whatever is wired to the control box. Know what is on a line before raising it.
+
 ---
 
 ## 4. Teleoperation and demonstrations
