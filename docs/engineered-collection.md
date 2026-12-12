@@ -102,6 +102,9 @@ change the pendant in the same sitting.
 Nothing in this repo knew where any camera was before this. `calibrate-handeye` solves the
 flange → camera transform for the wrist D415 from views of a stationary AprilTag.
 
+A camera fixed in the cell, such as the base OAK, is calibrated the other way round: see
+[`calibrate-basecam`](procedures.md#313-ur5vla-calibrate-basecam).
+
 The solve (`perception/handeye.solve_axxb`) is implemented in this repo rather than calling
 `cv2.calibrateHandEye`, because **OpenCV 5 dropped that function from its Python bindings** while
 keeping the `CALIB_HAND_EYE_*` constants — easy to miss, and this cell has OpenCV 5.0.0. It is

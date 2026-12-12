@@ -64,7 +64,7 @@ runs in-process (no server, about 2 ms per step).
      viewpoint, set by eye, and about 4 deg (over 10 cm at the handle) off on episode 8. So the base
      camera has `fuse: false`: its detections are logged (`look.base`) but not given to the policy.
      `connect` refuses `fuse: true` with a file marked `calibrated: false`. An eye-to-hand calibration
-     must replace the file first.
+     must replace the file first. See [Base camera](#base-camera).
 
    Intrinsics come from the cameras themselves.
 
@@ -188,6 +188,33 @@ checks, so they hold whatever the backend asks:
 
 After any hold (a pause, a dropped chunk), the policy's chain restarts from the measured joints
 rather than from its old target.
+
+## Base camera
+
+The base OAK sees the handle through the whole swing, while the wrist camera loses it, so fusing its
+sightings would give the policy the door's angle all the way. That needs the OAK's pose to a few
+millimetres, which the sim-overlay estimate does not give (the shut handle casts about 137 mm off the
+circle). `ur5vla calibrate-basecam` measures it with an AprilTag held on the gripper; the full
+procedure is [3.13](procedures.md#313-ur5vla-calibrate-basecam).
+
+```bash
+ur5vla calibrate-basecam -c configs/door.yaml -p configs/policy/door_rl.yaml --tag-size 0.13
+```
+
+1. Measure the printer pose first (the check at the end compares against it).
+2. Run the command, capture 12 to 15 views, and finish with the arm out of the camera's view of the handle.
+3. If the fit is good, it writes `configs/calibration/base_eye_to_hand.yaml` and prints the policy
+   lines to change. It does not edit the policy file; paste them under `cameras.base`:
+
+   ```yaml
+       calibration: configs/calibration/base_eye_to_hand.yaml
+       fuse: true
+       detector: {max_off_circle_m: 0.02}    # keep the other detector keys; this tightens 0.20
+   ```
+4. Run `policy-check` ([step 1b](#step-1b-policy-check-on-the-live-sensors-read-only)) and watch
+   `look.base`: the shut handle should show under 20 mm off the circle. Only then run with the camera fused.
+
+Redo it whenever the OAK or its mount is touched. Do not fuse on a calibration the command refused.
 
 ## Printer pose
 

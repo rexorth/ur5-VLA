@@ -22,6 +22,7 @@ Demonstrations:
 
 Engineered (scripted) data collection -- docs/engineered-collection.md:
     ur5vla calibrate-handeye -c configs/engineered.yaml --start cube_look    where the wrist camera is
+    ur5vla calibrate-basecam -c configs/door.yaml -p configs/policy/door_rl.yaml --tag-size 0.13    where the base camera is
     ur5vla cube-check        -c configs/engineered.yaml -p configs/policy/scripted_cube.yaml
     ur5vla collect           -c configs/engineered.yaml -p configs/policy/scripted_cube.yaml -y
 
@@ -58,6 +59,7 @@ from .control.safety import cause, describe
 from .keys import KeyListener
 from .policy import BackendContext, PolicyDone, backend_class, build_backend
 from .perception.cube import CubeError
+from .perception import basecam
 from .perception.handeye import CalibrationError
 from .perception.tags import TagError
 from .recording import EpisodeRecorder
@@ -72,6 +74,7 @@ log = logging.getLogger('ur5vla')
 
 # Where `calibrate-handeye` writes, and what the scripted policy files point at by default.
 HANDEYE_PATH = 'configs/calibration/wrist_handeye.yaml'
+BASECAM_PATH = 'configs/calibration/base_eye_to_hand.yaml'     # what `calibrate-basecam` writes
 TAG_SIZE_M = 0.0362                 # the cell's AprilTag 36h11 tags: 36.2 mm black square
 
 
@@ -79,7 +82,7 @@ def _load(args) -> config_mod.RunConfig:
     cfg = config_mod.load(args.config, getattr(args, 'policy', None), getattr(args, 'teleop', None))
     if getattr(args, 'dry_run', False):
         cfg.robot.dry_run = True
-    if hasattr(args, 'policy') and not cfg.policy:
+    if hasattr(args, 'policy') and not cfg.policy and not getattr(args, 'policy_optional', False):
         raise SystemExit('no policy: pass -p configs/policy/<backend>.yaml or add a policy: block')
     if (start := getattr(args, 'start', None)) is not None:
         if start not in cfg.robot.start_poses:
@@ -2096,6 +2099,175 @@ def cmd_calibrate_handeye(args) -> int:
                          ('viewer', lambda: _close_viewer(viewer)))
 
 
+BASECAM_INTRO = """Calibrate the fixed base camera against an AprilTag held on the gripper. The arm only moves
+when YOU move it, in freedrive.
+  - Fix the tag target flat and rigid on the gripper, facing the base camera. Measure its black
+    square (--tag-size): a wrong size scales the whole calibration.
+  - Take {min_views}-15 views. Between views turn the wrist 20+ deg, about DIFFERENT axes (wrist 1,
+    wrist 3, and tilt the tool), and spread the tag over the camera's image. Pure sliding teaches
+    nothing about the camera's orientation.
+  - Hold still when you press Enter: the picture and the joints are read together.
+  - The last step checks the shut handle in the image: when you are done, move the arm and yourself out
+    of the camera's view of the printer's handle, then press d.
+keys: [Enter] capture a view  [u] undo  [d] done  [q] quit without saving"""
+
+
+def _basecam_handle_check(cfg: config_mod.RunConfig, camera: str, fit, rgb, intr) -> None:
+    """The shut-handle check, with the policy file's printer pose and the camera's detector, for the new
+    calibration and, to compare, for the one the policy file uses now."""
+    from .config import from_dict
+    from .perception.handeye import load_camera_pose
+    from .policy.door import DoorBackend, HandleDetectorConfig, load_runtime
+    policy = cfg.policy or {}
+    p = policy['printer']
+    rt = load_runtime(policy['runtime'])
+    printer = rt.PrinterPose.from_measured(float(p['x']), float(p['y']), math.radians(p['yaw_deg']),
+                                           **({'z': float(p['z'])} if 'z' in p else {}))
+    eye = (policy.get('cameras') or {}).get(camera) or {}
+    detector = from_dict(HandleDetectorConfig, eye.get('detector') or {}, f'policy.cameras.{camera}.detector')
+    print('\nshut-handle check (the model\'s shut handle against the cyan blob the door backend finds):')
+    poses = [('this calibration', fit.T_base_cam)]
+    if eye.get('calibration'):
+        try:
+            poses.append((f'now in the policy file ({eye["calibration"]})',
+                          load_camera_pose(eye['calibration']).T_base_cam))
+        except (CalibrationError, AttributeError) as exc:
+            print(f'  (cannot compare with the current file: {exc})')
+    for what, T in poses:
+        print(f'  {what}: ' + basecam.check_shut_handle(rgb, T, intr, printer, detector,
+                                                         DoorBackend.ray_from).summary())
+
+
+def cmd_calibrate_basecam(args) -> int:
+    cfg = _load(args)
+    out = Path(args.out)
+    if out.exists() and not args.force:
+        print(f'{out} already exists: pass --force to replace it, or --out for another file',
+              file=sys.stderr)
+        return 1
+    has_handle_model = 'runtime' in (cfg.policy or {}) and 'printer' in (cfg.policy or {})
+    handle_rgb = None
+    if args.record:
+        captures, layout, intr, camera, handle_image = basecam.load_record(args.record)
+        if handle_image and Path(handle_image).is_file() and has_handle_model:
+            import cv2
+            handle_rgb = cv2.cvtColor(cv2.imread(handle_image), cv2.COLOR_BGR2RGB)
+    else:
+        if not sys.stdin.isatty():
+            print('calibrate-basecam needs a terminal: the keys record the views', file=sys.stderr)
+            return 2
+        if args.tag_size is None:
+            raise SystemExit('calibrate-basecam needs --tag-size: the tag\'s BLACK square edge in metres, '
+                             'measured (a wrong size scales the whole calibration)')
+        camera, layout = args.camera, _tag_layout(args)
+        captures, intr, handle_rgb, record_dir = _capture_basecam(args, cfg, layout)
+        if captures is None:
+            return 0
+    try:
+        fit = basecam.solve(captures, layout, intr)
+    except CalibrationError as exc:
+        print(f'NOT calibrated: {exc}')
+        fit = None
+    if not args.record:
+        path = basecam.save_record(Path(cfg.logging.root) / 'basecam', captures, layout, intr, camera, fit,
+                                   handle_image=str(record_dir / 'handle.jpg') if handle_rgb is not None else '')
+        print(f'\nsaved the {len(captures)} captures to {path}; recompute with: ur5vla calibrate-basecam '
+              f'-c {args.config}' + (f' -p {args.policy}' if args.policy else '') + f' --record {path}')
+    if fit is None:
+        return 1
+    print('\nper view: tag spread from the mean tag-on-flange pose, and tag-corner reprojection')
+    for i, (d, px) in enumerate(zip(fit.view_spread_mm, fit.view_reproj_px, strict=True), 1):
+        print(f'  view {i:2d}: {d:5.1f} mm   {px:5.2f} px')
+    print(fit.summary())
+    print(f'T_flange_tag translation (mm): {np.round(fit.T_flange_tag[:3, 3] * 1000, 1).tolist()}')
+    print(f'T_base_cam translation (mm): {np.round(fit.T_base_cam[:3, 3] * 1000, 1).tolist()}')
+    if handle_rgb is not None and has_handle_model:
+        _basecam_handle_check(cfg, camera, fit, handle_rgb, intr)
+    elif has_handle_model:
+        print('\n(no picture of the handle was kept, so no shut-handle check)')
+    note = args.note or ''
+    if not fit.ok:
+        # Same rule as calibrate-handeye: a rejected fit never lands on the path the policy reads.
+        path = fit.fixed_camera(camera, note).save(str(out) + '.rejected')
+        print(f'This is too loose to fuse the camera with (over {basecam.WARN_SPREAD_MM:.0f} mm spread or '
+              f'{basecam.MAX_REPROJ_PX:.0f} px). The usual causes are too few DIFFERENT wrist orientations, '
+              f'a tag that flexes or is not flat, or a wrong --tag-size. Written to {path} for '
+              f'inspection; nothing was written to {out}.')
+        return 1
+    path = fit.fixed_camera(camera, note).save(out)
+    print(f'written: {path}')
+    print(f'\nto use it, in the policy file under cameras.{camera}:\n'
+          f'    calibration: {path}\n    fuse: true\n    detector: {{max_off_circle_m: 0.02}}   '
+          f'# keep the other detector keys; this tightens 0.20')
+    return 0
+
+
+def _capture_basecam(args, cfg: config_mod.RunConfig, layout):
+    """Freedrive and capture views. Returns (captures, intrinsics, a picture for the handle check,
+    the folder the pictures went in), or (None, ...) when the user quit or took nothing."""
+    import cv2
+
+    from .perception import tags as tags_mod
+    cameras = _start_cameras(cfg, [args.camera])
+    arm = make_arm(cfg.robot)
+    try:
+        cam, intr = _perception_camera(cfg, cameras, args.camera)
+        print(f'{args.camera}: {intr.width}x{intr.height}, fx={intr.fx:.1f} fy={intr.fy:.1f} '
+              f'cx={intr.cx:.1f} cy={intr.cy:.1f}')
+        print(f'AprilTag 36h11, {layout.tag_size_m * 1000:.1f} mm black square, tag(s) {sorted(layout.centres)}')
+        _connect_arm(cfg, arm)
+        print(BASECAM_INTRO.format(min_views=basecam.MIN_VIEWS))
+        if not _confirm('Start freedrive? The arm goes limp, so hold it. Its payload must be right on '
+                        'the pendant, or it sags or drifts.', args.yes):
+            return None, intr, None, None
+        record_dir = Path(cfg.logging.root) / 'basecam' / time.strftime('%Y%m%d-%H%M%S')
+        record_dir.mkdir(parents=True, exist_ok=True)
+        taken: dict[bytes, basecam.Capture] = {}
+
+        def capture(state) -> bool:
+            if float(np.max(np.abs(state.qd))) > args.still_rad_s:
+                print('\x1b[Knot recorded: the arm is moving, hold still and press Enter again', flush=True)
+                return False
+            frame = cam.latest()
+            corners = tags_mod.detect(frame.rgb) if frame is not None else {}
+            pose = tags_mod.solve_pose(corners, layout, intr) if corners else None
+            if pose is None:
+                print('\x1b[Knot recorded: the tag is not seen well enough (not in view, too small, '
+                      'or a wrong --tag-size / --tag-ids)', flush=True)
+                return False
+            image = record_dir / f'view{len(taken) + 1:02d}.jpg'
+            cv2.imwrite(str(image), cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR))
+            taken[state.q.copy().tobytes()] = basecam.Capture(
+                state.q.copy(), pose, {i: corners[i] for i in pose.tag_ids}, str(image))
+            print(f'\x1b[Ktag {np.linalg.norm(pose.t):.2f} m from the camera, '
+                  f'reprojection {pose.reproj_px:.2f} px', flush=True)
+            return True
+
+        keys: queue.Queue[str] = queue.Queue()
+
+        def next_key(timeout: float) -> str | None:
+            try:
+                return keys.get(timeout=timeout)
+            except queue.Empty:
+                return None
+
+        with KeyListener({k: (lambda k=k: keys.put(k)) for k in WORKSPACE_KEYS}):
+            recorded = _record_points(cfg, arm, next_key, sys.stdout.isatty(), _angles_line, capture)
+        print('\x1b[K', end='')
+        if not recorded or not recorded[0]:
+            print('nothing saved')
+            return None, intr, None, None
+        captures = [taken[q.tobytes()] for q in recorded[0]]
+        frame = cam.latest()
+        handle_rgb = None if frame is None else frame.rgb
+        if handle_rgb is not None:
+            cv2.imwrite(str(record_dir / 'handle.jpg'), cv2.cvtColor(handle_rgb, cv2.COLOR_RGB2BGR))
+        return captures, intr, handle_rgb, record_dir
+    finally:
+        with _ignore_sigint('calibrate-basecam cleanup'):
+            _run_closers(('cameras', lambda: _stop_cameras(cameras)), ('arm', arm.close))
+
+
 LOOK_DOWN_WARN_DEG = 35.0       # beyond this the depth of a table is too oblique to trust
 
 
@@ -2484,10 +2656,11 @@ def _collect_episodes(args, cfg: config_mod.RunConfig, run_name: str, run_dir: P
 WORKSPACE_KEYS = {'\n': 'record', 'p': 'record', 'u': 'undo', 'd': 'done', 'q': 'quit'}
 
 
-def _record_points(cfg: config_mod.RunConfig, arm, next_key, live: bool, show=None):
+def _record_points(cfg: config_mod.RunConfig, arm, next_key, live: bool, show=None, on_record=None):
     """Freedrive, and a point each time `record` comes from next_key(timeout), until `done`.
     Returns (joint configurations, the robot's own TCP poses), or None on `quit`. show(q) is what the
-    live and recorded lines say about a pose (default: the TCP point)."""
+    live and recorded lines say about a pose (default: the TCP point). on_record(state), if given, runs
+    at each record and returns False to refuse the point (it says why itself)."""
     check = SafetyLayer(cfg.safety, cfg.robot.period_s)
     offset = np.asarray(cfg.safety.tcp_offset_m, dtype=float)
     if show is None:
@@ -2514,6 +2687,8 @@ def _record_points(cfg: config_mod.RunConfig, arm, next_key, live: bool, show=No
             if action == 'record':
                 if not driving:
                     print('\x1b[Knot recorded: the robot is stopped', flush=True)
+                    continue
+                if on_record is not None and not on_record(state):
                     continue
                 qs.append(state.q.copy())
                 robot_tcp.append(state.tcp_pose.copy())
@@ -2938,6 +3113,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--tip-m', type=float, metavar='L',
                    help='the closed fingertips\' end, in metres past the flange (default: a saved record\'s '
                         f'value, else {printer_pose.TIP_M}: CAD 255 mm + 7 mm soft grip)')
+    p.add_argument('-y', '--yes', action='store_true', help='start freedrive without asking')
+    p = add('calibrate-basecam', cmd_calibrate_basecam, policy=True, dry=True)
+    p.set_defaults(policy_optional=True)       # the policy file only adds the shut-handle check
+    p.add_argument('--camera', default='base', help='the fixed camera to calibrate (default base)')
+    p.add_argument('--out', default=BASECAM_PATH, metavar='FILE',
+                   help=f'where to write the calibration (default {BASECAM_PATH}); an existing file is '
+                        f'not overwritten without --force')
+    p.add_argument('--force', action='store_true', help='replace an existing --out file')
+    p.add_argument('--tag-ids', metavar='IDS', default='0',
+                   help='AprilTag 36h11 id(s) of the target, comma separated (default 0)')
+    p.add_argument('--tag-size', type=float, metavar='M',
+                   help='the target\'s BLACK SQUARE edge in metres, measured (required unless --record): '
+                        'a big tag, 0.12-0.15, for a camera 1.2-1.6 m away')
+    p.add_argument('--tag-spacing', type=float, metavar='M',
+                   help='centre-to-centre spacing of a tag grid, metres (with several --tag-ids)')
+    p.add_argument('--still-rad-s', type=float, default=0.1, metavar='W',
+                   help='refuse a capture while any joint moves faster than this (default 0.1 rad/s)')
+    p.add_argument('--record', metavar='FILE',
+                   help='no robot, no camera: recompute from a saved record (also redoes the shut-handle check)')
+    p.add_argument('--note', help='recorded in the calibration file')
     p.add_argument('-y', '--yes', action='store_true', help='start freedrive without asking')
     # ---- engineered data collection ----
     p = add('calibrate-handeye', cmd_calibrate_handeye, dry=True, view=True)

@@ -683,6 +683,65 @@ unknown `--pose` name lists the names that exist.
 The exit code is 0 only when the arm got there. A refused target, a declined prompt, or a move that
 did not complete returns 1, so `ur5vla move ... && ur5vla run ...` runs nothing after a failed move.
 
+### 3.13 `ur5vla calibrate-basecam`
+
+Finds where the cell's fixed base camera (the OAK, camera name `base`) is in the robot's base frame,
+so the door policy can fuse its handle sightings. `calibrate-handeye` ([engineered
+collection](engineered-collection.md#hand-eye-calibration)) does the wrist camera, which rides on the
+arm; this is the other kind, a camera fixed in the cell (eye-to-hand). **The command never moves the
+arm.** You move it by hand in freedrive and press Enter at each view.
+
+```bash
+ur5vla calibrate-basecam -c configs/door.yaml -p configs/policy/door_rl.yaml --tag-size 0.13
+ur5vla calibrate-basecam -c configs/door.yaml -p configs/policy/door_rl.yaml --record runs/basecam/<time>.json
+```
+
+| Option | Meaning |
+|---|---|
+| `--tag-size` | The target's black square edge, metres, measured with calipers. Required for a live run. A wrong size scales the whole calibration |
+| `--tag-ids`, `--tag-spacing` | The 36h11 id (default 0), or a row-major grid of ids with its centre-to-centre spacing |
+| `--camera` | The camera to calibrate (default `base`) |
+| `--out` | Where to write it (default `configs/calibration/base_eye_to_hand.yaml`). An existing file is never overwritten unless `--force` |
+| `-p` | The door policy file. Optional: with it, the command also checks the shut handle ([below](#check-3)) |
+| `--still-rad-s` | Refuse a capture while a joint moves faster than this (default 0.1) |
+| `--record` | No robot, no camera: recompute from a saved record, including the shut-handle check |
+| `--note`, `-y` | A note for the calibration file; start freedrive without asking |
+
+1. **The target.** Fix a 36h11 AprilTag, as large as fits the gripper (120 to 150 mm; the camera is
+   1.2 to 1.6 m away and sees 640x480 at fx 515, so a 130 mm tag is about 45 px wide), flat and rigid on
+   the gripper, facing the base camera. It must not flex: any wobble becomes calibration error. Its
+   place on the flange is solved for, so it need not be measured.
+2. **Capture 12 to 15 views.** Freedrive the arm so the tag is in view, hold still, press Enter. The
+   terminal says how far the tag is and how well it was fitted; a view where the tag is not seen
+   or the arm is moving is refused. Between views turn the wrist 20 deg or more, **about different
+   axes** (wrist 1, wrist 3, and tilting the tool), and move the tag around the camera's image.
+   Sliding the arm without turning the wrist, or turning only wrist 3, cannot be solved and is refused.
+   `d` finishes, `u` removes the last view, `q` quits.
+3. **The handle picture.** Before `d`, move the arm and yourself out of the camera's view of the
+   printer's handle: the command keeps the last frame for the shut-handle check.
+4. **Result.** It saves every view (joints, tag corners and pose, picture) to
+   `<logging.root>/basecam/<time>.json`, solves the camera's pose and the tag's place on the flange
+   together, and writes the camera's pose as a `FixedCamera` file (`calibrated: true`, with its
+   residuals).
+
+**Accuracy.** The tag does not move on the flange, so every view must put it in the same place
+there. The report gives that spread across views (mm RMS and worst, degrees) and, separately, how many
+pixels the solved chain leaves between each tag corner and where it was detected. Up to 5 mm spread
+and 3 px is good, up to 12 mm is usable but loose, worse is **not saved**: it goes to
+`<out>.rejected` and the command exits 1, so a bad run never replaces a working calibration. The
+spread is conservative: it is the noise of each view's tag pose, which the solve averages down (in
+simulation a spread of 8 mm went with the camera ~9 mm out).
+
+<a id="check-3"></a>**Check: the shut handle.** With `-p`, the command projects the model's shut handle
+(from the policy file's `printer:`) into the base image and compares it with the cyan blob the door
+backend's detector finds nearest, in pixels and in mm off the handle circle, for the new calibration
+and for the one the policy file uses now (today's estimate puts it about 137 mm off). The new one
+should be within a few pixels and under 20 mm. The printer pose in the policy file must be the
+measured one ([Printer pose](door-policy.md#printer-pose)), or this check measures the pose error.
+
+It then prints the lines to put in `configs/policy/door_rl.yaml` under `cameras.base`; it edits no
+existing file.
+
 ---
 
 ## 4. Teleoperation and demonstrations
