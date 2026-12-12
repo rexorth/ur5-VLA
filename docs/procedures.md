@@ -620,6 +620,26 @@ once on a line you know, and use `--hold` where it must be held for certain.
 
 > `--set` drives whatever is wired to the control box. Know what is on a line before raising it.
 
+### 3.12 `ur5vla move`
+
+Moves the arm to a pose and exits. Use it to park the arm, or to check a pose before you use it as a
+`--start`.
+
+```bash
+ur5vla move -c configs/cell.yaml --pose printer_view [-y] [--dry-run]       # a pose under robot.start_poses
+ur5vla move -c configs/cell.yaml --q 0 -90 90 -90 -90 0 [-y] [--dry-run]    # joint angles, deg, base to wrist 3
+```
+
+The move is the same `moveJ` as the one `prepare` and `--start` make
+([3.10](#310-ur5vla-prepare)). The command refuses a target outside `safety.joint_min_deg` /
+`joint_max_deg`, outside the pendant's own limits, or where the TCP would leave the workspace box on
+the way there. Then it shows the target and the current joints and asks for confirmation (`-y`
+skips this). It moves at `robot.move_speed_deg_s` and prints the joints where the arm stopped. An
+unknown `--pose` name lists the names that exist.
+
+The exit code is 0 only when the arm got there. A refused target, a declined prompt, or a move that
+did not complete returns 1, so `ur5vla move ... && ur5vla run ...` runs nothing after a failed move.
+
 ---
 
 ## 4. Teleoperation and demonstrations

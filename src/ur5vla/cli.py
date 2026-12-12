@@ -3,6 +3,7 @@
     ur5vla state        -c configs/cell.yaml                       read-only robot state
     ur5vla cameras      -c configs/cell.yaml                       camera fps / drops / frame age
     ur5vla gripper      -c configs/cell.yaml [--activate | --open | --close | --to 0.5]
+    ur5vla move         -c configs/cell.yaml (--pose NAME | --q J1 J2 J3 J4 J5 J6)   moveJ there, checked
     ur5vla policy-check -c configs/cell.yaml -p configs/policy/openpi.yaml   query, no motion
     ur5vla run          -c configs/cell.yaml -p configs/policy/openpi.yaml --prompt "..."
 
@@ -1509,6 +1510,26 @@ def cmd_prepare(args) -> int:
             arm.close()
 
 
+def cmd_move(args) -> int:
+    cfg = _load(args)
+    if args.pose is not None:
+        if args.pose not in cfg.robot.start_poses:
+            raise SystemExit(f"--pose: no pose {args.pose!r} under robot.start_poses in {args.config}; "
+                             f"it has: {', '.join(cfg.robot.start_poses) or 'none'}")
+        q_deg, what = list(cfg.robot.start_poses[args.pose]), f"pose '{args.pose}'"
+    else:
+        q_deg, what = args.q, 'target'
+    arm = make_arm(cfg.robot)
+    try:
+        _connect_arm(cfg, arm)
+        if _move_to(cfg, arm, q_deg, what, args.yes) != MOVED:
+            return 1
+        print(f'now at {np.round(np.rad2deg(arm.read_state().q), 2).tolist()} deg')
+        return 0
+    finally:
+        arm.close()
+
+
 def cmd_demo(args) -> int:
     cfg = _load(args)
     scenarios, rounds, scheduled = _demo_schedule(args, cfg)
@@ -2403,6 +2424,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_deadman(p)
     p = add('prepare', cmd_prepare, dry=True)
     p.add_argument('-y', '--yes', action='store_true', help='move to the calibration pose without asking')
+    p = add('move', cmd_move, dry=True)
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument('--pose', metavar='NAME', help='a named pose under robot.start_poses')
+    target.add_argument('--q', nargs=6, type=float, metavar='DEG',
+                        help='six joint angles in degrees, base to wrist 3')
+    p.add_argument('-y', '--yes', action='store_true', help='move without asking')
     p = add('workspace', cmd_workspace, dry=True)
     p.add_argument('--margin', type=float, default=0.0, metavar='M',
                    help='grow the box by M metres on every side (default 0)')
