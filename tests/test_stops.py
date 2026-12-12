@@ -317,6 +317,9 @@ def _fake_rtde(monkeypatch, robot):
 
     monkeypatch.setitem(sys.modules, 'rtde_receive', types.SimpleNamespace(RTDEReceiveInterface=Receive))
     monkeypatch.setitem(sys.modules, 'rtde_control', types.SimpleNamespace(RTDEControlInterface=Control))
+    # connect() first opens a TCP connection to robot.ip's RTDE port (_check_reachable): replaced too,
+    # so these tests never reach the real controller and pass with no network.
+    monkeypatch.setattr('ur5vla.robot.arm._check_reachable', lambda host, port, timeout_s: None)
 
 
 def test_rtde_arm_waits_for_a_stopped_robot_and_reuploads_after_a_stop(monkeypatch):
