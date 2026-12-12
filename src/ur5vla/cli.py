@@ -2285,6 +2285,29 @@ def cmd_to_lerobot(args) -> int:
     return convert.run(args)
 
 
+class _HelpOnErrorParser(argparse.ArgumentParser):
+    """Bad arguments print the failing command's full help, then the error, and exit 2.
+
+    argparse sends leftover arguments (`gripper close`) to the top-level parser, which only knows the
+    command list, so parse_args re-reports them through the chosen command's parser.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.commands: dict[str, argparse.ArgumentParser] = {}     # build_parser fills the top level's
+
+    def error(self, message):
+        self.print_help(sys.stderr)
+        self.exit(2, f'{self.prog}: error: {message}\n')
+
+    def parse_args(self, args=None, namespace=None):
+        ns, extra = self.parse_known_args(args, namespace)
+        if extra:
+            command = self.commands.get(getattr(ns, 'cmd', None), self)
+            command.error(f"unrecognized arguments: {' '.join(extra)}")
+        return ns
+
+
 def build_parser() -> argparse.ArgumentParser:
     """The whole CLI, built separately from main() so the shipped defaults can be TESTED.
 
@@ -2292,10 +2315,11 @@ def build_parser() -> argparse.ArgumentParser:
     which would have ended every episode after the first with NO_CUBE. A default that cannot be
     asserted on is a default nobody checks.
     """
-    parser = argparse.ArgumentParser(prog='ur5vla', description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = _HelpOnErrorParser(prog='ur5vla', description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('-v', '--verbose', action='store_true')
     sub = parser.add_subparsers(dest='cmd', required=True)
+    parser.commands = sub.choices
 
     def add(name, fn, policy=False, dry=False, view=False, teleop=False):
         p = sub.add_parser(name)
