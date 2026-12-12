@@ -167,6 +167,22 @@ def test_watchdog_holds_then_resumes(tmp_path):
     assert result.end_reason == 'timeout'
 
 
+class CountsRefusals(SlowAfterFirst):
+    def reset(self):
+        super().reset()
+        self.refusals = 0
+
+    def chunk_refused(self):
+        self.refusals += 1
+
+
+def test_the_backend_hears_of_each_chunk_the_loop_refused(tmp_path):
+    backend = CountsRefusals()
+    _, ep, _ = run(tmp_path, {}, backend, seconds=2.5)
+    refused = [c for c in read_jsonl(ep / CHUNKS) if not c['accepted']]
+    assert refused and backend.refusals == len(refused)
+
+
 class BlockingCamera(ThreadedCamera):
     def __init__(self, name):
         super().__init__(name)

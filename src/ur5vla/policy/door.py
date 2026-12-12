@@ -17,7 +17,8 @@ this backend cannot drift apart. What this file adds is what only the cell has:
   * the timing: one policy step per 0.1 s. Each chunk runs from the last target to the new one over
     0.1 s and then holds it (4 steps); with `control: {refill_fraction: 0.5, crossfade_steps: 0}`
     the next step is asked for as the 0.1 s runs out. After a hold (Observation.held) the chain
-    restarts from the measured joints. time_scale > 1 plays it in slow motion: each 0.1 s step runs
+    restarts from the measured joints; a step whose chunk the loop refused is forgotten
+    (chunk_refused). time_scale > 1 plays it in slow motion: each 0.1 s step runs
     over 0.1 * time_scale s, and the policy's clock (the handle's age) runs that much slower, so what
     it sees per step is as in training -- for the first slow runs;
   * the episode's end: the door seen at success_deg or more for success_hold_s (PolicyDone). A door
@@ -34,6 +35,7 @@ here moves the arm by itself; the control loop executes the chunks under its usu
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import logging
@@ -248,6 +250,7 @@ class DoorBackend(PolicyBackend):
         self._vector_guard = False
         self._fresh = True
         self._t_success: float | None = None
+        self._before_step: tuple[np.ndarray, float, Any] | None = None    # for chunk_refused()
         self.steps = 0
         self.detections = 0
 
@@ -438,6 +441,8 @@ class DoorBackend(PolicyBackend):
         hi = obs.ft if obs.ft_max is None else obs.ft_max
         f_peak, tau_peak = self.tool.peaks(obs.q, lo, hi)
         x = self.observer.build(obs.q, closure, wrench, f_peak, tau_peak, self.chain.p_tgt, self.clock(obs.t))
+        # What this step changes on the assumption that its chunk runs; chunk_refused() puts it back.
+        self._before_step = (self.observer.last_action.copy(), self.observer.g_cmd, copy.deepcopy(self.chain))
         a = self.policy.act(x)
         self.observer.note_action(a)
         q_targets, gripper = self.chain.chunk(obs.q, a, c.horizon)
@@ -449,6 +454,12 @@ class DoorBackend(PolicyBackend):
                 'door_age_s': door_age, 'door_band_deg': list(self.door_band(self.door_deg, door_age)),
                 'look': looks, 'held': obs.held, 'reanchored': self.chain.reanchored, 'step': self.steps}
         return ActionChunk(q_targets, gripper, RT.POLICY_DT * c.time_scale, self.now(), info)
+
+    def chunk_refused(self) -> None:
+        """The arm never runs the last step. Put back the last action and gripper command the policy's
+        next inputs show, and the chain, so the next step goes on from the last target the arm was
+        given, not from the refused one (a jump of up to one step's motion)."""
+        self.observer.last_action, self.observer.g_cmd, self.chain = self._before_step
 
     def clock(self, t: float) -> float:
         """The policy's clock at host time t: slower than the host's by time_scale."""

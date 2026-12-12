@@ -533,6 +533,7 @@ class ControlLoop:
                 chunk_s, last_accepted_resets = new_s, resets
             else:
                 self._watchdog_deadline = prev_deadline
+                self.backend.chunk_refused()
             self._latencies.append(t_recv - obs.t)
             rec.log_chunk({
                 't_obs': obs.t, 't_start': chunk.t_start, 't_request': t_req, 't_received': t_recv,

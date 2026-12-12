@@ -26,8 +26,9 @@ class PolicyBackend(ABC):
     """What every backend implements: connect, infer, reset, close. The rest has defaults.
 
     Order of calls: attach(ctx) once, then connect(); guards() once, when the control loop is built;
-    then per episode reset() and infer() at the policy's rate. A backend may be imported from
-    outside this package (`backend: package.module:Class` in the policy file).
+    then per episode reset() and infer() at the policy's rate, with chunk_refused() right after an
+    infer() whose chunk the loop refused. A backend may be imported from outside this package
+    (`backend: package.module:Class` in the policy file).
     """
 
     # Whether `ur5vla run` must be given a prompt (--prompt or `prompt:`): False for a backend that
@@ -43,6 +44,11 @@ class PolicyBackend(ABC):
         (control.safety.Guard), checked every tick on the measured joints and on every target by the
         SafetyLayer, whatever the backend commands. Called once, after connect(). Default: none."""
         return []
+
+    def chunk_refused(self) -> None:
+        """The chunk the last infer() returned will never run: the loop refused it (MergeResult.refused:
+        it came too late, or from an observation before a hold). Undo whatever infer() did on the
+        assumption that it would run, e.g. a remembered last action. Default: nothing to undo."""
 
     @abstractmethod
     def connect(self) -> PolicyInfo: ...    # handshake, chunk length, expected cameras

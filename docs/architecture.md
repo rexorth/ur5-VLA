@@ -397,7 +397,9 @@ names and unit conversion; the server applies its own checkpoint's normalisation
 - **Interface.** `connect()` returns a `PolicyInfo` (chunk length, action spacing, which cameras the
   policy needs); `infer(observation)` returns an `ActionChunk`; `reset()` starts an episode;
   `close()`. A backend with nothing more to give raises `PolicyDone`, which ends the episode as
-  `policy_done`.
+  `policy_done`. `chunk_refused()` follows an `infer()` whose chunk the loop refused (`late` or
+  `reset`), so a backend that remembers its own output can forget it: the door policy puts back its
+  last action, gripper command and chain target.
 - **One output form.** Every `ActionChunk` holds absolute joint targets in radians (H×6), a gripper
   value per step (0 open … 1 closed), the step spacing `dt`, and `t_start`, when step 0 is due:
   the time of the observation it answers, or for the door policy, whose steps run on from its last

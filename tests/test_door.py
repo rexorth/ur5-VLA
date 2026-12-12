@@ -393,6 +393,26 @@ def test_after_a_hold_the_chain_restarts_from_the_measured_joints(door):
     np.testing.assert_allclose(c.q_targets[0], PRINTER_VIEW)
 
 
+G_CMD, LAST_ACTION = 30, slice(32, 39)      # the policy's inputs: its gripper command and its last action
+
+
+@needs_runtime
+def test_a_refused_step_is_forgotten(door):
+    b, _ = door
+    first = np.array([1.0, 0, 0, 0, 0, 0, 1.0])         # +x, gripper shut
+    b.policy.action = first
+    c1 = b.infer(obs_at(PRINTER_VIEW, t=1.0))
+    b.policy.action = np.array([0, 1.0, 0, 0, 0, 0, -1.0])     # +y, gripper open: the loop refuses it
+    c2 = b.infer(obs_at(PRINTER_VIEW, t=1.1, seq=1))
+    assert np.abs(c2.q_targets[1] - c1.q_targets[1]).max() > 1e-3
+    b.chunk_refused()
+    b.policy.action = first
+    c3 = b.infer(obs_at(PRINTER_VIEW, t=1.2, seq=2))
+    np.testing.assert_allclose(c3.info['x'][LAST_ACTION], first)
+    assert c3.info['x'][G_CMD] == 1.0
+    np.testing.assert_allclose(c3.q_targets[0], c1.q_targets[1])      # on from the last target the arm got
+
+
 @needs_runtime
 def test_the_gripper_reading_maps_onto_the_policys_closure(door):
     b, _ = door
