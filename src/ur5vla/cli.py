@@ -987,6 +987,10 @@ def cmd_policy_check(args) -> int:
             if args.step and _quit_typed():
                 break
             obs = loop.observe(prompt)
+            # Nothing here runs a chunk, so the arm never follows one: each query starts after a hold. A
+            # backend stepping from its own last target (the door chain) then restarts from the measured
+            # joints, and |step0 - q| below is the policy's step rather than its drift from the arm.
+            obs.held = True
             t0 = time.monotonic()
             try:
                 chunk = backend.infer(obs)
