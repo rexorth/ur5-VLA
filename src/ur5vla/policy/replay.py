@@ -1,8 +1,9 @@
 """Exercises the execution path with no policy server and no GPU (`replay`).
 
 Two sources:
-  * episode: returns a recorded episode's chunks in order, re-timed to the current observation.
-    The targets are absolute, so start from the recorded start pose (robot.start_q_deg), or the
+  * episode: returns the chunks a recorded episode ran, in order, re-timed to the current observation.
+    A chunk the loop refused (merged too late, or from before a hold) never moved the arm, so it is
+    skipped. The targets are absolute, so start from the recorded start pose (robot.start_q_deg), or the
     crossfade from elsewhere will trip the step limit.
   * sine (no episode given): a slow sinusoid on one joint around wherever the arm was at the
     first inference after reset(). Defaults move wrist 3 by +-5 deg over 4 s (~8 deg/s peak).
@@ -39,17 +40,19 @@ class ReplayBackend(PolicyBackend):
 
     def __init__(self, **params):
         self.cfg = from_dict(ReplayConfig, params, 'policy (replay)')
-        self._chunks: list[dict] = []
+        self._chunks: list[tuple[int, dict]] = []     # (line in chunks.jsonl, the chunk) of each accepted one
         self._i = 0
         self._anchor: tuple[np.ndarray, float] | None = None
 
     def connect(self) -> PolicyInfo:
         c = self.cfg
         if c.episode is not None:
-            self._chunks = read_jsonl(Path(c.episode) / CHUNKS)
+            self._chunks = [(i, rec) for i, rec in enumerate(read_jsonl(Path(c.episode) / CHUNKS))
+                            if rec['accepted']]
             if not self._chunks:
-                raise ValueError(f'replay: no chunks recorded in {c.episode}')
-            chunk_len, dt = len(self._chunks[0]['q_targets']), self._chunks[0]['dt']
+                raise ValueError(f'replay: no accepted chunks recorded in {c.episode}')
+            first = self._chunks[0][1]
+            chunk_len, dt = len(first['q_targets']), first['dt']
         else:
             chunk_len, dt = c.chunk_len, 1.0 / c.action_hz
         return PolicyInfo('replay', chunk_len, dt, list(c.camera_map),
@@ -65,10 +68,10 @@ class ReplayBackend(PolicyBackend):
     def _replay(self, obs: Observation) -> ActionChunk:
         if self._i >= len(self._chunks):
             raise PolicyDone(f'replayed all {len(self._chunks)} chunks')
-        rec = self._chunks[self._i]
+        line, rec = self._chunks[self._i]
         self._i += 1
         return ActionChunk(np.asarray(rec['q_targets']), np.asarray(rec['gripper']), rec['dt'], obs.t,
-                           {'replayed_chunk': self._i - 1})
+                           {'replayed_chunk': line})
 
     def _sine(self, obs: Observation) -> ActionChunk:
         c = self.cfg
