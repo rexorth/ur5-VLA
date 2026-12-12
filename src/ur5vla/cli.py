@@ -211,6 +211,13 @@ def _enter_or_esc(prompt: str) -> bool:
 # apart from REFUSED (the pose/path is unsafe or the move failed) so a caller can let a decline carry
 # on from where the arm is while a refusal still stops.
 MOVED, DECLINED, REFUSED = 'moved', 'declined', 'refused'
+# After a moveJ, the most any joint may be from the target, in deg, for the move to count as arrived.
+# RTDEArm.move_j raises when ur_rtde's blocking moveJ returns False, but nobody has checked on the
+# hardware that moveJ can't return True with the arm short of the target; reading the joints back
+# settles it for every caller (prepare, --start, collect's look pose, move). After the moveJ to the
+# start pose, five door episodes (2026-12-11) began within 0.007 deg of it on every joint, so 0.5 deg
+# trips only on a move that stopped short, not on how closely the arm settles.
+MOVE_ARRIVAL_TOL_DEG = 0.5
 
 
 def _move_to_start(cfg: config_mod.RunConfig, arm, assume_yes: bool, name: str | None = None) -> str:
@@ -258,8 +265,8 @@ def _move_to(cfg: config_mod.RunConfig, arm, q_deg: list[float], what: str, assu
              confirm: Callable[[str], bool] | None = None) -> str:
     """moveJ to q_deg after confirmation. Returns MOVED, DECLINED (the operator said no), or REFUSED
     (the pose is outside our limits or the robot's, the TCP would leave the workspace box on the way
-    (check_path), or the move didn't complete). `confirm`: ask the question some other way (the
-    --view modal) instead of the terminal [Y/n] prompt."""
+    (check_path), or the move didn't complete or ended short of q_deg). `confirm`: ask the question
+    some other way (the --view modal) instead of the terminal [Y/n] prompt."""
     q = np.deg2rad(q_deg)
     check = SafetyLayer(cfg.safety, cfg.robot.period_s)
     refused = check.check_command(q, q)
@@ -289,6 +296,13 @@ def _move_to(cfg: config_mod.RunConfig, arm, q_deg: list[float], what: str, assu
         arm.move_j(q, np.deg2rad(cfg.robot.move_speed_deg_s), np.deg2rad(cfg.robot.move_accel_deg_s2))
     except ArmError as exc:
         print(f'move to the {what} failed: {exc}')
+        return REFUSED
+    q_end = arm.read_state().q
+    off_deg = np.rad2deg(np.abs(q_end - q))
+    if off_deg.max() > MOVE_ARRIVAL_TOL_DEG:
+        j = int(off_deg.argmax())
+        print(f'move to the {what} did not arrive: joint {j} ended {off_deg[j]:.2f} deg from it (more '
+              f'than {MOVE_ARRIVAL_TOL_DEG} deg); the arm is at {np.round(np.rad2deg(q_end), 1).tolist()} deg')
         return REFUSED
     return MOVED
 
