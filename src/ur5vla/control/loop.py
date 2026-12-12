@@ -354,6 +354,13 @@ class ControlLoop:
                         rec.log_event('hold', reason=hold_reason)
                         if self.compliance is not None:
                             self.compliance.reset()         # relax the spring while the arm is stopped
+                    elif target is not None:
+                        # This tick's target was refused while the arm was not servoing (a resume
+                        # target, or an episode's first): drop the trajectory as a hold does. Left in
+                        # the buffer, a NaN would blend into every later chunk (0 x NaN is NaN), and the
+                        # next observation would not carry `held`, so a backend that steps on from its
+                        # own targets (the door chain) would never restart from the arm.
+                        self.buffer.reset(state.q, state.gripper)
                 elif q_exec is not None:
                     if target is not None and mode == Mode.HOLD:
                         rec.log_event('resume')

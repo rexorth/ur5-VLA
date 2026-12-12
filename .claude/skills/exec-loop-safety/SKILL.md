@@ -1,6 +1,6 @@
 ---
 name: exec-loop-safety
-description: Exhaustively check the control loop's execution thread (ControlLoop._exec_loop in src/ur5vla/control/loop.py), the code that streams servoJ to the UR5, against five safety promises, in every sequence of outcomes up to 3-4 ticks. Use after any change to loop.py's execution thread, its stops, holds, shadow mode or --on-violation handling, or to how it calls the arm, gripper, F/T sensor, SafetyLayer or ChunkBuffer. Offline; touches no hardware.
+description: Exhaustively check the control loop's execution thread (ControlLoop._exec_loop in src/ur5vla/control/loop.py), the code that streams servoJ to the UR5, against six promises, in every sequence of outcomes up to 3-4 ticks. Use after any change to loop.py's execution thread, its stops, holds, shadow mode or --on-violation handling, or to how it calls the arm, gripper, F/T sensor, SafetyLayer or ChunkBuffer. Offline; touches no hardware.
 ---
 
 # Execution-thread safety check
@@ -13,7 +13,7 @@ F/T sensor, SafetyLayer, chunk buffer and recorder, and the flags other threads 
 **every** sequence of their answers, including every exception they can raise, for up to 3 ticks
 (`--ticks 4` for a deeper run). It does this under all 9 run modes: `--on-violation stop|ignore|pause`
 x `--shadow` x compliance, less shadow with compliance, which the constructor refuses. Each run is
-held to five promises:
+held to six promises:
 
 | Property | Promise | Harm if broken |
 |---|---|---|
@@ -22,6 +22,7 @@ held to five promises:
 | P3 shadow-sends-nothing | `--shadow` never calls servoJ, servoStop or the gripper | a "nothing moves" bring-up run moves the arm |
 | P4 hard-stop-is-final | after an e-stop, a hard state violation (robot stopped) or a gripper / F/T fault, nothing more is sent, the thread ends, and the episode ends as `estop` or `safety` | the arm keeps moving through an e-stop or a fault |
 | P5 gripper-gets-finite | the gripper is never commanded a NaN or inf value | the Robotiq conversion raises mid-tick, and a dry run silently drives a NaN gripper |
+| P6 refused-target-dropped | a target the SafetyLayer refused, that the loop holds on (`pause`, or `ignore` of a NaN) rather than ending or driving through, is dropped from the buffer (`buffer.reset`) that tick, in any mode | a NaN stays in the buffer and blends into every later chunk, so nothing is sent again; a refused resume target leaves the next observation without `held`, so the door chain steps on from targets the arm never reached and the arm never resumes (#7, #8) |
 
 Other threads reach `_exec_loop` only through flags it reads once a tick: `running`, `estop`,
 `_stale` and `_watchdog_deadline`, plus `buffer.sample()`. A choice at each read therefore covers
@@ -39,7 +40,7 @@ From the repo root (no GPU, no network, no robot; about 15 s):
 
 It exits 0 on `PASS`, and 1 with one `FAIL` block per broken property. Each block gives the number
 of failing runs and the simplest run, one line per tick: each choice as `point=value`, in the order
-`_exec_loop` met them, then `=>` what broke. `--mutants` runs five broken variants of `loop.py`, built
+`_exec_loop` met them, then `=>` what broke. `--mutants` runs six broken variants of `loop.py`, built
 in memory. Each must be `CAUGHT`, failing its property in more runs than the code as it is.
 
 ## Fixed finding (2026-12-10): a NaN gripper left servoJ running
@@ -71,6 +72,21 @@ This check cannot see the first change on its own. With `gripper=g_next` in plac
 `gripper.command`, and the stand-in gripper raises only on NaN, as the real `RobotiqGripper.command`
 does. If `mode, sent = Mode.SERVO, q_cmd` moves back below `self.gripper.command(g_cmd)`, this check
 still passes. `test_gripper_failure_after_servoj_still_ends_in_servostop` fails.
+
+## Fixed finding (2026-12-12): a target refused outside SERVO stayed in the buffer
+
+The hold branch reset the buffer only when `mode == Mode.SERVO`. Under `--on-violation pause` (or
+`ignore` of a NaN), a target refused while the arm held or had not started stayed in the buffer:
+- a NaN chunk blended into every later chunk (0 x NaN is NaN), so the arm got nothing more (#8);
+- a refused resume target never moved the reset count, so the next observation did not carry
+  `held`, and a backend that steps on from its own targets kept asking for targets the arm never
+  reached (#7).
+
+The hold branch now also resets the buffer when this tick's target was refused while not servoing
+(`elif target is not None:`). P6 was added with the fix; its mutant turns that branch off. Before the
+fix P6 fails in `pause` and `ignore` runs whose first target is refused. `tests/test_loop.py` guards
+it end to end: `test_a_refused_resume_target_restarts_the_backend_from_the_arm` and
+`test_a_nan_chunk_does_not_block_the_chunks_after_it`.
 
 ## Is it a real bug or a modelling error?
 
@@ -127,7 +143,7 @@ Coverage record:
 
 | File | sha256[:16] at the last confirmed sync | Covered |
 |---|---|---|
-| `src/ur5vla/control/loop.py` | `abb5df21752f5334` | `_exec_loop`, `_stop`, `_relax`, `_log_relaxed`, `_end`, `SOFT_VIOLATIONS`, `UNSENDABLE`, the shadow/compliance refusal in `__init__` |
+| `src/ur5vla/control/loop.py` | `7a8634ac20236b8f` | `_exec_loop`, `_stop`, `_relax`, `_log_relaxed`, `_end`, `SOFT_VIOLATIONS`, `UNSENDABLE`, the shadow/compliance refusal in `__init__` |
 | `src/ur5vla/robot/robotiq.py` | `5abcebc3d7140b6d` | `RobotiqGripper.command` |
 | `src/ur5vla/control/safety.py` | `6a8415a43a29f5b9` | `non_finite_target` only: the `SafetyLayer` stand-in calls it to decide when `invalid_target` is the only verdict. The other limits are stood in for |
 
@@ -135,7 +151,11 @@ Coverage record:
 NaN-gripper fix. The door work, not yet committed, includes shadow mode, backend guards and the
 contact limits. Moved forward on 2026-12-11 over the inference thread's refusal of chunks from
 before a hold, `Observation.held` worked out from the buffer's reset count (the hold branch no longer
-sets a `_held` flag) and the `ActionChunk.t_start` rename; all five mutants were still caught. At this sync, 3 ticks give 41,498 runs. The check prints
+sets a `_held` flag) and the `ActionChunk.t_start` rename; all five mutants were still caught.
+Moved forward on 2026-12-12, from commit `f832e15`, over the hold branch's reset of a target refused
+outside SERVO (P6 added) and two changes to the inference thread only: the wait for the arm to stop
+before a held observation, and `backend.chunk_refused()`. All six mutants were caught (P6's in 17,675
+runs), and `--ticks 4` passed in 477,534 runs. At this sync, 3 ticks give 41,498 runs. The check prints
 the current hashes first. If they differ from the table, or `git log -- src/ur5vla/control/loop.py`
 shows commits after the sync, re-read the changed code against the choice-point table. Move the
 hashes and sync commit forward only after confirming the check still describes the code.
@@ -146,12 +166,13 @@ hashes and sync commit forward only after confirming the check still describes t
   door finding, each merged chunk resuming ~10-15 ms along its trajectory and doubling the per-tick
   speed, was numeric timing outside this model. It was fixed on 2026-12-11 in `door.py`; see the
   `verify` skill's door feature. So is the inference thread's refusal of a chunk whose observation
-  came before a hold (`ChunkBuffer.merge(..., since)`); `tests/test_loop.py` guards it.
-- What `ChunkBuffer` keeps after a refused tick. Open finding from the 2026-12-10 review: under
-  `--on-violation pause` or `ignore`, a NaN chunk that arrives while `mode` is not `SERVO` stays in the
-  buffer. `ChunkBuffer.merge` blends it into every later chunk as NaN (zero times NaN is NaN), so the arm
-  sends nothing until the episode times out. Nothing unsafe is sent. A NaN joint did this before the fix,
-  and a NaN gripper does it now.
+  came before a hold (`ChunkBuffer.merge(..., since)`); `tests/test_loop.py` guards it. So are the
+  wait for the arm to stop before an observation that carries `held`, with the hold point moved to
+  where it stopped (#6), and `PolicyBackend.chunk_refused` after a refused chunk (#12); both are
+  guarded in `tests/test_loop.py`.
+- What `ChunkBuffer` does with a reset. The stand-in only records the call: P6 checks that
+  `_exec_loop` drops a refused target, not that `ChunkBuffer.reset` empties the trajectory
+  (`tests/test_units.py`).
 - Whether the SafetyLayer's limits are right (`tests/test_stops.py` and others).
 - Real time: overruns, a servoJ call that blocks, the 2 s join in `run_episode`.
 - The controller's own behaviour, and runs longer than the tick bound.

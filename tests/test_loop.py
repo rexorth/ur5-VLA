@@ -654,3 +654,38 @@ def test_a_crossfade_after_a_hold_starts_where_the_arm_stopped(tmp_path):
                         cameras={'base': camera}, arm=CoastingArm(ROBOT, decel=1.0))
     assert result.end_reason == 'timeout', result
     assert result.holds == 1 and 'resume' in events(ep)
+
+
+def test_a_refused_resume_target_restarts_the_backend_from_the_arm(tmp_path):
+    # pause: call 5's jump holds the arm. Call 6 (held) jumps too, so its resume target is refused while
+    # the arm holds. Unless call 7 is `held` as well, a backend that steps on from its own targets keeps
+    # asking for targets the arm never reached, and the arm never resumes.
+    backend = DoorShaped(jumps={5, 6})
+    result, ep, _ = run(tmp_path, {}, backend, seconds=1.5, on_violation='pause', control={'crossfade_steps': 0})
+    assert result.end_reason == 'timeout', result
+    assert [o.held for o in backend.seen[4:7]] == [False, True, True]
+    assert 'resume' in events(ep)
+
+
+class NanFirstChunk(HoldBackend):
+    """Holds still; the first chunk of each episode has a NaN gripper."""
+    n = 0
+
+    def reset(self):
+        self.n = 0
+
+    def infer(self, obs):
+        self.n += 1
+        chunk = super().infer(obs)
+        if self.n == 1:
+            chunk.gripper[:] = np.nan
+        return chunk
+
+
+@pytest.mark.parametrize('on_violation', ['ignore', 'pause'])
+def test_a_nan_chunk_does_not_block_the_chunks_after_it(tmp_path, on_violation):
+    # The NaN chunk is refused while the arm is not servoing. Left in the buffer, it would blend into
+    # every later chunk as NaN (0 x NaN is NaN), and nothing would be sent again.
+    result, _, arm = run(tmp_path, {}, NanFirstChunk(), on_violation=on_violation, seconds=1.0)
+    assert result.end_reason == 'timeout', result
+    assert arm.n_servo > 0

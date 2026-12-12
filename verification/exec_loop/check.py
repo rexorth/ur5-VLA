@@ -5,7 +5,7 @@ the other threads' flags it reads (running, the e-stop, the stale-camera and wat
 the chunk buffer holds, the SafetyLayer's verdicts, and the arm, gripper, F/T sensor and recorder
 calls, including the exceptions they can raise. It explores EVERY sequence of those choices for up
 to --ticks ticks, under each of the 9 run modes (on_violation stop|ignore|pause x shadow x compliance;
-shadow with compliance is refused by the constructor), and checks five properties on each run:
+shadow with compliance is refused by the constructor), and checks six properties on each run:
 
   P1 refused-never-sent    servoJ only gets a target the SafetyLayer accepted this tick, or one it
                            refused that `--on-violation ignore` may drive through (soft and sendable),
@@ -17,6 +17,10 @@ shadow with compliance is refused by the constructor), and checks five propertie
                            fault sends nothing that tick or later, ends the thread, and ends the
                            episode as 'estop' (e-stop) or 'safety'.
   P5 gripper-gets-finite   the gripper is never commanded a NaN or inf value.
+  P6 refused-target-dropped  a target the SafetyLayer refused, that the loop holds on rather than
+                           ending or driving through, is dropped from the buffer (buffer.reset) that
+                           tick, in any mode: left in, a NaN poisons every later chunk, and the next
+                           observation would not carry `held`.
 
 Every other thread's influence on _exec_loop is a read of one of those flags or of the buffer, so
 choosing each read's value covers every interleaving of those threads with this one, at tick
@@ -278,6 +282,15 @@ def check_run(loop, log, mode, soft, unsendable) -> list[str]:
     for tick, what, g in calls:
         if what == 'gripper_command' and not np.isfinite(g):
             bad.append(f'P5 gripper-gets-finite: tick {tick} commanded the gripper {g}')
+    # P6
+    for i, (tick, what, detail) in enumerate(calls):
+        if what != 'check_command' or detail[1] is None:
+            continue
+        verdict = detail[1]
+        held = verdict in soft and (on_violation == 'pause' or (on_violation == 'ignore' and verdict in unsendable))
+        if held and not any(t == tick and w == 'buffer_reset' for t, w, _ in calls[i:]):
+            bad.append(f'P6 refused-target-dropped: tick {tick} held on a refused target ({verdict}) '
+                       f'and left it in the buffer')
     return bad
 
 
@@ -356,6 +369,9 @@ MUTANTS = {
     'P5 gripper-gets-finite': [(
         'None if self.shadow else state.q, gripper=g_next)',
         'None if self.shadow else state.q)')],
+    'P6 refused-target-dropped': [(
+        'elif target is not None:',
+        'elif False:')],
 }
 
 
