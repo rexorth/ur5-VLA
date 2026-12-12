@@ -578,6 +578,49 @@ removed, so re-tare (`ur5vla prepare`) every so often, and after the sensor warm
 doesn't; it warns if the sensor hasn't been zeroed since it powered up
 ([architecture.md](architecture.md#ft-sensor)).
 
+### 3.10b `ur5vla ft-weight`
+
+Checks the tool-weight model that compensates the F/T sensor (`ft_sensor.tool_mass_kg`,
+`tool_com_m`; the door policy subtracts it) and refits it from readings at many still poses. Run it
+after anything on the tool changes, or when the free-motion reading of `ur5vla state` is not near
+zero away from the calibration pose. Gripper empty, nothing touching the tool.
+
+```bash
+ur5vla ft-weight -c configs/door.yaml              # the default poses
+ur5vla ft-weight -c configs/door.yaml --freedrive  # you place the arm, Enter records
+ur5vla ft-weight -c configs/door.yaml --record runs/ft_weight/<file>.json   # no robot
+```
+
+| Option | Meaning |
+|---|---|
+| `--freedrive` | Instead of the pose list, the arm goes limp and you move it by hand; Enter records a point and reads the sensor for the next second (hold still), `u` undoes, `d` finishes. Take at least 10 poses, wrist 2 from 50 to past 180 deg, wrist 1 and wrist 3 over wide ranges |
+| `--record FILE` | No robot: recompute the fit from a saved record, at the config's current model |
+| `--dwell S` | Seconds of F/T reading at each pose (default 1) |
+| `-y` | Move (or start freedrive) without asking |
+
+**What it does.** It prints the 22 default poses (the tare pose's base, shoulder and elbow; wrist 1
+from -135 to -45, wrist 2 from 50 to 225, wrist 3 from -90 to 90; the first has the gripper level)
+and asks once. Then each pose is a `moveJ` through the same checks as `ur5vla move` (joint limits,
+the pendant's limits, the workspace box on the path); the first refusal ends the run. At each it
+waits until the arm is still, averages the reading for `--dwell`, and skips a pose where the arm
+moved. Start with the arm near the calibration pose: the first move swings the wrist.
+
+**The fit.** Relative to the calibration pose, the weight shows as `[m d, c x m d]` with `d` the
+change of gravity in the flange's axes. Mass `m` and centre `c` come from linear least squares, with a
+constant offset for each axis (the sensor's drift since its zero), so a drifted zero does not bend
+the result. The output gives:
+
+- the leftover per pose and per axis (RMS and largest) for the config's current model, for the
+  refit as pasted, and for the refit with the offset taken out;
+- the offset, and the conditioning. It warns when the poses tilt the tool in too few directions, and
+  refuses when they cannot tell the mass and centre apart (for example only wrist 3 turning);
+- the `tool_mass_kg:` and `tool_com_m:` lines to paste under `ft_sensor:`. **The command never writes
+  the config.**
+
+It also checks `ft_tare.json` ([3.10](#310-ur5vla-prepare)): if the sensor was not zeroed at the
+calibration pose recently, it says so. The fit still works, but run `ur5vla prepare` first for a clean
+measurement. The readings are saved under `logging.root/ft_weight/` (poses, readings, tare time).
+
 ### 3.11 Controller I/O
 
 The control box's digital and analog I/O, under the pendant's own names, without the pendant:

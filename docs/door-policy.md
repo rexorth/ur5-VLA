@@ -50,6 +50,13 @@ runs in-process (no server, about 2 ms per step).
    model (1.324 kg, centre of mass (2.0, -2.6, 54.9) mm) assumes the sensor was zeroed there. `run`
    does this before each episode (`--reuse-tare` skips it while the zero still holds). If anything
    on the tool changes, refit the model (the training side's `axia_twin.compensate`).
+
+   To check the model, or refit it from readings at many poses instead of one episode, run
+   `ur5vla ft-weight -c configs/door.yaml` ([procedures 3.10b](procedures.md#310b-ur5vla-ft-weight)).
+   It moves the arm through the orientations this policy reaches (wrist 2 from 50 to past 180 deg),
+   reads the F/T sensor at each, and prints the leftover of the current model, then the refit's
+   `tool_mass_kg` and `tool_com_m` to paste. It never writes the config. Leftovers within the
+   training's own noise (about 1.5 N per force axis and 0.08 N·m per torque axis) are acceptable.
 5. **The cameras.** Each entry under `cameras:` in the policy file names its calibration file:
    - The wrist D415's hand-eye calibration, `configs/calibration/wrist_handeye.yaml`. `connect` warns
      if it differs from the one the policy trained with.

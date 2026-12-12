@@ -1572,6 +1572,165 @@ def cmd_prepare(args) -> int:
             arm.close()
 
 
+def _read_still(arm, ft, dwell_s: float) -> tuple[np.ndarray, np.ndarray, bool]:
+    """The F/T mean over dwell_s, with the arm's joints (rad) at the end, and whether it stayed put
+    for it (ft_weight.MOVED_DEG). wrench() is the mean since its last call, so the first call
+    only clears what arrived before the arm settled."""
+    from . import ft_weight
+    ft.wrench()
+    q0 = arm.read_state().q
+    time.sleep(dwell_s)
+    w = ft.wrench()
+    q1 = arm.read_state().q
+    fault = ft.fault()
+    if w is None or fault is not None:
+        raise RuntimeError(f'F/T sensor: {fault or "no reading"}')
+    return np.asarray(w, dtype=float), q1, bool(np.abs(np.rad2deg(q1 - q0)).max() < ft_weight.MOVED_DEG)
+
+
+def _ft_weight_poses(args, cfg: config_mod.RunConfig, arm, ft):
+    """Take the readings: (q_deg, wrench) arrays, or None if declined, refused or failed."""
+    from . import ft_weight
+    tare_q = cfg.ft_sensor.tare_q_deg
+    if args.freedrive:
+        if not sys.stdin.isatty():
+            print('--freedrive needs a terminal: the keys record the points', file=sys.stderr)
+            return None
+        print('Freedrive: move the arm by hand to a pose, let go of the tool, and press Enter; the '
+              'reading is taken for the next second, so hold still and touch nothing. Cover the '
+              'orientations the task reaches (wrist 2 from 50 to past 180 deg, wrist 1 and wrist 3 '
+              'over wide ranges), at least 10 poses. Gripper empty.\n'
+              'keys: [Enter] record  [u] undo  [d] done  [q] quit without saving')
+        if not _confirm('Start freedrive? The arm goes limp, so hold it. Its payload must be right on '
+                        'the pendant, or it sags or drifts.', args.yes):
+            return None
+        keys: queue.Queue[str] = queue.Queue()
+        check = SafetyLayer(cfg.safety, cfg.robot.period_s)
+        taken: list[tuple[np.ndarray, np.ndarray, bool]] = []     # per recorded point, in step with it
+
+        def next_key(timeout: float) -> str | None:
+            """The key, taking the reading first on a record, so it is read where the arm was put."""
+            try:
+                key = keys.get(timeout=timeout)
+            except queue.Empty:
+                return None
+            action = WORKSPACE_KEYS.get(key)
+            if action == 'record' and check.robot_condition(arm.read_state()) is None:
+                taken.append(_read_still(arm, ft, args.dwell))
+            elif action == 'undo' and taken:
+                taken.pop()
+            return key
+
+        with KeyListener({k: (lambda k=k: keys.put(k)) for k in WORKSPACE_KEYS}):
+            recorded = _record_points(cfg, arm, next_key, live=False,
+                                      show=lambda q: str(np.round(np.rad2deg(q)).astype(int).tolist()))
+        if not recorded or len(recorded[0]) != len(taken):
+            print('nothing saved' if not recorded else 'the readings fell out of step with the points: redo it')
+            return None
+        keep = []
+        for i, (q, (_, q_end, still)) in enumerate(zip(recorded[0], taken)):
+            if not still or np.abs(np.rad2deg(q - q_end)).max() >= ft_weight.MOVED_DEG:
+                print(f'point {i + 1} moved while it was read: dropped')
+            else:
+                keep.append(i)
+        return (np.rad2deg(np.array([recorded[0][i] for i in keep])).reshape(-1, 6),
+                np.array([taken[i][0] for i in keep]).reshape(-1, 6))
+    poses = ft_weight.default_poses(tare_q)
+    print(f'{len(poses)} still poses, {args.dwell:g} s of F/T reading at each (joint degrees, base to wrist 3):')
+    for i, q in enumerate(poses):
+        print(f'  {i + 1:>2}  {q}')
+    print('The arm moves through all of them by moveJ, each checked against the joint limits and the '
+          'workspace; the first refusal ends the run. Gripper empty, nothing touching the tool.')
+    if not _confirm('Move the arm through these poses?', args.yes):
+        return None
+    qs, wrenches = [], []
+    for i, q_deg in enumerate(poses):
+        if _move_to(cfg, arm, q_deg, f'pose {i + 1}/{len(poses)}', True) != MOVED:
+            return None
+        if not _wait_still(arm):
+            print(f'the arm did not come to rest at pose {i + 1}')
+            return None
+        try:
+            w, q, still = _read_still(arm, ft, args.dwell)
+        except RuntimeError as exc:
+            print(exc)
+            return None
+        if not still:
+            print(f'pose {i + 1}: the arm moved while it was read: skipped')
+            continue
+        qs.append(np.rad2deg(q))
+        wrenches.append(w)
+    return np.array(qs).reshape(-1, 6), np.array(wrenches).reshape(-1, 6)
+
+
+def cmd_ft_weight(args) -> int:
+    from . import ft_weight
+    cfg = _load(args)
+    tool = getattr(cfg.ft_sensor, 'tool_mass_kg', None)
+    current = None if tool is None else (float(tool), list(cfg.ft_sensor.tool_com_m))
+    saved = ft_weight.load(args.record) if args.record else None
+    tare_q = saved['tare_q_deg'] if saved else cfg.ft_sensor.tare_q_deg
+    if tare_q is None or cfg.ft_sensor.type == 'none' and not saved:
+        print('needs ft_sensor.type and ft_sensor.tare_q_deg in the cell file, the pose the sensor is '
+              'zeroed at', file=sys.stderr)
+        return 2
+    if saved is None:
+        run_dir = Path(cfg.logging.root) / f'{time.strftime("%Y%m%d-%H%M%S")}_ft-weight'
+        with sessionlog.session_log(run_dir / sessionlog.NAME):
+            taken = _ft_weight_measure(args, cfg)
+        if taken is None:
+            return 1
+        q_deg, wrench, tare_record = taken
+        note = ft_weight.tare_note(tare_record, tare_q, time.time())
+        tare_time = tare_record['time'] if tare_record else None
+    else:
+        q_deg, wrench, tare_time = saved['q_deg'], saved['wrench'], saved.get('tare_time')
+        note = None if tare_time is None else ft_weight.tare_note(
+            {'q_deg': list(tare_q), 'time': tare_time}, tare_q, saved.get('time', time.time()))
+    if note:
+        print(f'NOTE: {note}')
+    try:
+        result = ft_weight.fit(q_deg, wrench, tare_q)
+    except ft_weight.FitError as exc:
+        print(f'no fit: {exc}')
+        if saved is None:
+            print(f'the readings: {ft_weight.save(Path(cfg.logging.root), q_deg, wrench, tare_q, tare_time, _sensor_id(cfg), current)}')
+        return 1
+    if saved is None:
+        path = ft_weight.save(Path(cfg.logging.root), q_deg, wrench, tare_q, tare_time, _sensor_id(cfg), current)
+        print(f'saved the readings to {path} (recompute with --record {path})')
+    print(ft_weight.report(q_deg, wrench, tare_q, result, current))
+    return 0
+
+
+def _ft_weight_measure(args, cfg: config_mod.RunConfig):
+    """Connect, check the gripper is empty and the zero is recent, and take the readings:
+    (q_deg, wrench, the tare record the sensor still holds) or None."""
+    arm, gripper = make_arm(cfg.robot), make_gripper(cfg.gripper, cfg.robot.dry_run)
+    ft = make_ft_sensor(cfg.ft_sensor, cfg.robot.dry_run)
+    try:
+        _connect_arm(cfg, arm)
+        gripper.connect()
+        ft.connect()
+        deadline = time.monotonic() + cfg.ft_sensor.connect_timeout_s
+        while (fault := ft.fault()) is not None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if fault is not None:
+            print(f'F/T sensor not ready: {fault}')
+            return None
+        reading = gripper.reading()
+        if reading is not None and reading.object_detected:
+            print('the gripper is holding something: empty it, the fit is for the tool alone')
+            return None
+        tare_record = _kept_tare(cfg, ft)
+        taken = _ft_weight_poses(args, cfg, arm, ft)
+        return None if taken is None else (*taken, tare_record)
+    finally:
+        ft.close()
+        gripper.close()
+        arm.close()
+
+
 def cmd_move(args) -> int:
     cfg = _load(args)
     if args.pose is not None:
@@ -2745,6 +2904,13 @@ def build_parser() -> argparse.ArgumentParser:
     add_deadman(p)
     p = add('prepare', cmd_prepare, dry=True)
     p.add_argument('-y', '--yes', action='store_true', help='move to the calibration pose without asking')
+    p = add('ft-weight', cmd_ft_weight, dry=True)
+    p.add_argument('--freedrive', action='store_true',
+                   help='you move the arm and press Enter at each pose, instead of the default pose list')
+    p.add_argument('--record', metavar='FILE',
+                   help='no robot: recompute the fit from a saved ft_weight record, at the config\'s current model')
+    p.add_argument('--dwell', type=float, default=1.0, metavar='S', help='seconds of F/T reading per pose (default 1)')
+    p.add_argument('-y', '--yes', action='store_true', help='move through the poses (or start freedrive) without asking')
     p = add('move', cmd_move, dry=True)
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument('--pose', metavar='NAME', help='a named pose under robot.start_poses')
