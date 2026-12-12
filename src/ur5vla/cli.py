@@ -2908,6 +2908,125 @@ def cmd_locate_printer(args) -> int:
     return 0
 
 
+def _tag_observations(cfg, arm, cam, intr, size_m: float, ids, frames: int, views: int):
+    """Photograph the tag(s) from the arm where it is (views=1), or from `views` poses the user
+    freedrives to. The arm is never commanded: a view is a pose the user holds still while
+    `frames` frames are taken, each paired with the joints read at that moment."""
+    from . import printer_tag
+    taken: list = []
+    keys: queue.Queue[str] = queue.Queue()
+
+    def next_key(timeout: float) -> str | None:
+        try:
+            return keys.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    for view in range(views):
+        if views > 1:
+            print(f'\nView {view + 1} of {views}: move the arm by hand so the wrist camera sees the tag(s), '
+                  f'press Enter, then [d], and hold still while it captures.')
+            with KeyListener({k: (lambda k=k: keys.put(k)) for k in WORKSPACE_KEYS}):
+                if _record_points(cfg, arm, next_key, sys.stdout.isatty()) is None:
+                    return None
+        seen, last, deadline = 0, -1, time.monotonic() + 10.0 + frames * 0.5
+        while seen < frames and time.monotonic() < deadline:
+            frame = cam.latest()
+            if frame is None or frame.seq == last:
+                time.sleep(0.02)
+                continue
+            last = frame.seq
+            seen += 1
+            taken += printer_tag.observe(frame.rgb, arm.read_state().q, intr, size_m, ids)
+        print(f'view {view + 1}: {seen} frames, {len(taken)} tag sightings so far')
+    return taken
+
+
+def cmd_tag_printer(args) -> int:
+    """register: with the printer's pose known, learn where the tag(s) are in its frame. locate:
+    the printer's pose from the tag(s), for the policy file. Commands no motion; writes only under
+    logging.root, never a config file."""
+    from . import printer_tag
+    from .perception.handeye import HandEye
+    cfg = _load(args)
+    reg_path = Path(args.registration or Path(cfg.logging.root) / printer_tag.REGISTRATION_FILE)
+    registering = args.action == 'register'
+    if args.views > 1 and not sys.stdin.isatty():
+        print('tag-printer --views needs a terminal: the keys record the views', file=sys.stderr)
+        return 2
+    reg = None
+    if registering:
+        if 'runtime' not in (cfg.policy or {}):
+            raise SystemExit("tag-printer register needs the door policy file for the printer's "
+                             'table height: -p configs/policy/door_rl.yaml')
+        from .policy.door import load_runtime
+        rt = load_runtime(cfg.policy['runtime'])
+        if args.record:
+            touches_q, saved = printer_pose.load_record(args.record)
+            fit = printer_pose.locate(touches_q, printer_pose.touch_model(rt),
+                                      args.tip_m if args.tip_m is not None else saved['length_m'])
+            truth, source = (fit.x, fit.y, fit.z, fit.yaw), f'touch record {args.record}'
+        else:
+            now = cfg.policy.get('printer')
+            if not now:
+                raise SystemExit('no printer pose to register against: pass --record or put `printer:` '
+                                 'in the policy file')
+            truth = (now['x'], now['y'], float(rt.NOMINAL_ORIGIN[2]), math.radians(now['yaw_deg']))
+            source = "the policy file's printer: line"
+        ids = {int(i) for i in args.tag_ids.split(',')} if args.tag_ids else None
+        size_m = args.tag_size
+    else:
+        reg = printer_tag.Registration.load(reg_path)
+        ids, size_m = set(reg.T_printer_tag), reg.tag_size_m
+    handeye = HandEye.load(args.handeye)
+    cameras = _start_cameras(cfg, [args.camera])
+    arm = make_arm(cfg.robot)
+    try:
+        cam, intr = _perception_camera(cfg, cameras, args.camera)
+        arm.connect(receive_only=args.views <= 1)      # takes no control unless the views need freedrive
+        if args.views > 1 and not _confirm('Start freedrive? The arm goes limp, so hold it.', args.yes):
+            return 0
+        obs = _tag_observations(cfg, arm, cam, intr, size_m, ids, args.frames, args.views)
+    finally:
+        with _ignore_sigint('tag-printer cleanup'):
+            _run_closers(('cameras', lambda: _stop_cameras(cameras)), ('arm', arm.close))
+    if not obs:
+        print('no tag seen: is the arm where the wrist camera sees it (printer_view), the tag lit and '
+              'in focus, and its id the registered one?', file=sys.stderr)
+        return 1
+    print(f'{len(obs)} sightings of tag(s) {sorted({o.tag_id for o in obs})}, '
+          f'worst reprojection {max(o.reproj_px for o in obs):.2f} px')
+    if registering:
+        reg = printer_tag.register(obs, handeye, printer_tag.pose_matrix(*truth), size_m)
+        print(f'registered against {source}: printer x {truth[0]:.4f} y {truth[1]:.4f} yaw '
+              f'{math.degrees(truth[3]):.2f} deg\nsightings agree on each tag to {reg.spread_mm:.1f} mm, '
+              f'{reg.spread_deg:.2f} deg RMS')
+        if reg.spread_mm > printer_tag.MAX_SPREAD_MM or reg.spread_deg > printer_tag.MAX_SPREAD_DEG:
+            print(f'NOT saved: the sightings disagree (limits {printer_tag.MAX_SPREAD_MM:.0f} mm, '
+                  f'{printer_tag.MAX_SPREAD_DEG:.1f} deg). Use more views from different angles, '
+                  f'a larger tag, or hold still.', file=sys.stderr)
+            return 1
+        print(f'saved {reg.save(reg_path)}')
+        return 0
+    got = printer_tag.locate(obs, handeye, reg)
+    print(f'from tag(s) {list(got.tags)}, {got.estimates} estimates: x {got.x:.4f} y {got.y:.4f} '
+          f'yaw {got.yaw_deg:.2f} deg\nframe tilt {got.tilt_deg:.2f} deg, z {got.z:.4f} m '
+          f'({got.z_offset_mm:+.1f} mm from registration), spread {got.spread_mm:.1f} mm / '
+          f'{got.spread_deg:.2f} deg RMS')
+    now = (cfg.policy or {}).get('printer')
+    if now:
+        dyaw = (got.yaw_deg - now['yaw_deg'] + 180) % 360 - 180
+        print(f'change from the policy file ({printer_pose.printer_line(now["x"], now["y"], now["yaw_deg"])}): '
+              f'x {(got.x - now["x"]) * 1000:+.1f} mm, y {(got.y - now["y"]) * 1000:+.1f} mm, '
+              f'yaw {dyaw:+.2f} deg')
+    if not got.ok:
+        print('\nCHECK THE DETECTION, not using this pose:\n  ' + '\n  '.join(got.problems), file=sys.stderr)
+        return 1
+    print('\nto use this pose, put it in the policy file:\n'
+          + printer_pose.printer_line(got.x, got.y, got.yaw_deg))
+    return 0
+
+
 def cmd_to_lerobot(args) -> int:
     return convert.run(args)
 
@@ -3133,6 +3252,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--record', metavar='FILE',
                    help='no robot, no camera: recompute from a saved record (also redoes the shut-handle check)')
     p.add_argument('--note', help='recorded in the calibration file')
+    p.add_argument('-y', '--yes', action='store_true', help='start freedrive without asking')
+    p = add('tag-printer', cmd_tag_printer, policy=True)
+    p.add_argument('action', choices=['register', 'locate'],
+                   help='register (once, printer pose known): learn where the tag(s) are in the printer '
+                        'frame. locate (each run): the printer pose from the tag(s). Commands no motion')
+    p.add_argument('--registration', metavar='FILE',
+                   help='the registration file (default: <logging.root>/printer_tag/registration.json)')
+    p.add_argument('--record', metavar='FILE', help="register against this locate-printer touch record "
+                   "(default: the policy file's printer: line)")
+    p.add_argument('--tip-m', type=float, metavar='L', help="with --record: override its fingertip length")
+    p.add_argument('--camera', default='wrist')
+    p.add_argument('--handeye', default=HANDEYE_PATH, metavar='FILE')
+    p.add_argument('--tag-ids', metavar='IDS', help='register only these 36h11 ids, comma separated '
+                   '(default: every tag seen)')
+    p.add_argument('--tag-size', type=float, default=TAG_SIZE_M, metavar='M',
+                   help=f'register: the BLACK SQUARE edge in metres (default {TAG_SIZE_M}); locate uses the '
+                        f'registered size')
+    p.add_argument('--frames', type=int, default=15, help='frames per view (default 15)')
+    p.add_argument('--views', type=int, default=1, metavar='N',
+                   help='N arm poses you freedrive to (default 1: where the arm is now). 2-3 average out '
+                        'the single-tag rotation ambiguity')
     p.add_argument('-y', '--yes', action='store_true', help='start freedrive without asking')
     # ---- engineered data collection ----
     p = add('calibrate-handeye', cmd_calibrate_handeye, dry=True, view=True)

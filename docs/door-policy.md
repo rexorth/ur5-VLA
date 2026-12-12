@@ -308,6 +308,63 @@ after a change to the printer model, run:
 .venv-lerobot/bin/ur5vla locate-printer -c configs/door.yaml -p configs/policy/door_rl.yaml --record FILE
 ```
 
+### Locate it with a tag, per run
+
+Touching takes minutes. With AprilTags (36h11 family, the same as the hand-eye calibration's) fixed to the
+printer's case, the wrist camera finds the printer in a few seconds instead. `ur5vla tag-printer` has two
+steps, and it never moves the arm and never writes a config file. It reads the joints only, like `policy-check`.
+
+**Where to put the tags.** Anywhere on the case that the wrist camera can see from `printer_view`: the code
+assumes nothing about where. Each tag id is registered on its own, so tags can be on different faces and at
+any angle, and need no measured spacing. Fix them rigidly (a tag that flexes or slips is an error you
+cannot see). Use several if you can, and the biggest the case has room for: a 36 mm tag at 30 cm is about 70 pixels across,
+and its rotation out of the plane is the weak part of the pose. A 60 to 100 mm tag
+seen from `printer_view` is much better. Measure the black square's edge with calipers and give it as
+`--tag-size`: a wrong size scales the camera-to-tag distance, which looks like a plausible pose.
+
+**Register, once, after a touch measurement.** Print each tag, fix it, measure the printer by touch (above)
+and paste its `printer:` line into the policy file, or keep the touch record. Then put the arm at a pose
+where the wrist camera sees the tag(s), for example `--start printer_view` on `run`, or by hand, and run:
+
+```
+.venv-lerobot/bin/ur5vla tag-printer register -c configs/door.yaml -p configs/policy/door_rl.yaml \
+    --tag-size 0.060 [--record <logging.root>/printer_pose/FILE.json] [--views 3]
+```
+
+It takes 15 frames (`--frames`), detects the tags, and saves each tag's pose in the printer frame, the tag
+size and how well the views agree, to `<logging.root>/printer_tag/registration.json`. The printer must be
+where the `printer:` line (or `--record`) says it is, and must not move afterwards relative to the tags. It
+refuses to save when the sightings disagree by more than 5 mm or 1.5 deg RMS.
+
+**Locate, each run.** Put the arm at the same kind of view and run:
+
+```
+.venv-lerobot/bin/ur5vla tag-printer locate -c configs/door.yaml -p configs/policy/door_rl.yaml
+```
+
+It prints the `printer:` line to paste into the policy file, the spread across frames and tags, the frame's
+tilt and its height against the table at registration, and the change from the policy file's `printer:`
+line. It exits non-zero, with no line to paste, when no registered tag is in view, or when any of these
+fails:
+
+- The frame is tilted more than 2 deg. The printer stands on the table, so a tilt means a bad detection
+  (usually the single-tag rotation ambiguity), a wrong `--tag-size` or hand-eye, or a tag that moved.
+- The frame is more than 10 mm off the table height it was registered at. Same causes.
+- The estimates disagree by more than 5 mm or 1.5 deg RMS across frames and tags.
+
+`--views N` (2 or 3) lets you freedrive to N poses, press **Enter** then **d** at each, and hold still while
+it captures. Views from different angles average out the single-tag ambiguity, so use them to register,
+and for any tag that is small or seen at a grazing angle.
+
+**How accurate to expect.** The error is the hand-eye calibration's (`wrist_handeye.yaml`, a few mm) plus the
+tag's pose error (a few mm for a small tag at 30 cm, less for a large one or several), and nearly all of the
+tag's pose error is in the yaw and tilt, which the checks above catch. Treat x and y as good to roughly
+5 mm and yaw to 1 to 2 deg until you have checked it. The policy trained with the printer within 4 cm and 6 deg,
+so that is enough. To check it: after registering, move the printer a few centimetres, run `locate-printer`
+by touch and `tag-printer locate`, and compare the two `printer:` lines. They should agree to the
+numbers above. Do this again whenever the hand-eye is recalibrated or a tag is touched, and register
+again after either.
+
 ## Logs
 
 Each episode directory holds the usual `ticks.npz`, `chunks.jsonl`, `events.jsonl` and `meta.json`.
