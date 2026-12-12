@@ -1,0 +1,82 @@
+# The printer-door RL policy (RoboSimStudio examples/10_ur5_cell/door_rl), run by the `door` backend
+# (src/ur5vla/policy/door.py). Use with configs/door.yaml; the runbook is docs/door-policy.md.
+#
+#   .venv-lerobot/bin/ur5vla policy-check -c configs/door.yaml -p configs/policy/door_rl.yaml -n 5
+#   .venv-lerobot/bin/ur5vla run -c configs/door.yaml -p configs/policy/door_rl.yaml --start printer_view --shadow
+#
+# Run from .venv-lerobot (it has CPU torch, which the checkpoint needs). No prompt: it has no language input.
+backend: door
+
+# The policy's sim-free runtime: its 69 inputs, its action chain, its network loader and the tool-weight
+# model. The training side keeps it in step with the training code; it is imported from here as is.
+runtime: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/door_policy_runtime.py
+
+# Update 21900 of ppo_door_v5_half (sha256 7049dee6fe38810e...), the user's choice on 2026-12-11 over
+# deploy.pt (update 15900). In the training sim, 32 episodes each with randomised dynamics, door to
+# 90 deg / within every limit: 100% / 81% with the printer at the training nominal, 100% / 72% at the
+# pose measured by touch on 2026-12-11 (yaw +9.7 deg). deploy.pt at that pose: 100% / 6%, its peak
+# torque over the 5 N m limit. configs/door.yaml's joint limits were set from deploy.pt's episodes.
+checkpoint: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/runs/ppo_door_v5_half/ckpt_21900.pt
+
+# The printer frame in base: origin (x, y) on the table under its front face, +x out of the front,
+# yaw of that +x. MEASURE IT ONCE PER SESSION before any real run (docs/door-policy.md, "Printer pose").
+# These are the training's nominal values. The policy trained with the printer within +-4 cm and
+# +-6 deg of them, its yaw known to 2.5 deg.
+printer: {x: 0.9273, y: -0.1937, yaw_deg: 178.26}
+
+# The cameras the cyan handle is looked for in. Each cyan blob's ray (through the camera's calibration;
+# for the wrist, with the arm's pose when the frame was taken) must meet the circle the handle's centre
+# travels about the hinge within max_off_circle_m, at a distance within range_m. The newest accepted
+# sighting from any camera with `fuse: true` is the policy's. Hue: tuned on the 2026-11-06 door demo
+# (episode 8), whose saturated handle pixels cluster at 194-202 deg.
+cameras:
+  wrist:
+    calibration: configs/calibration/wrist_handeye.yaml
+    detector: {hue_deg: [185, 212], sat_min: 0.35, val_min: 0.20, min_pixels: 40,
+               max_off_circle_m: 0.015, range_m: [0.20, 1.20]}
+  # The base OAK sees the handle ~1.5 m away (~5 px wide at 640x480; ~100-200 px of blob) through the
+  # whole swing in ep 8. Its pose is only the sim overlay's ESTIMATE (~4 deg off: the shut handle casts
+  # 137 mm off the circle), so it is LOGGED ONLY (fuse: false) until an eye-to-hand calibration replaces
+  # the file. max_off_circle_m is wide only so the logs show where the estimate puts the handle: TIGHTEN
+  # it to ~0.02 with a real calibration.
+  # Colour: the OAK's white balance puts the handle at hue 184-186 deg, bright (value ~0.7-0.8); the
+  # UR5's light-blue joint caps sit at 200-204 and the cell's faint cyan-blue background is dark (value
+  # ~0.17). This gate isolates the handle on ep 8 from shut to 90 deg.
+  base:
+    calibration: configs/calibration/base_overlay_estimate.yaml
+    fuse: false
+    detector: {hue_deg: [176, 194], sat_min: 0.40, val_min: 0.45, min_pixels: 15, max_blobs: 10,
+               max_off_circle_m: 0.20, range_m: [0.8, 2.5]}
+
+# The Robotiq's reading fully open and fully shut on nothing (episodes 8 and 9): mapped to the policy's
+# 0 .. 0.98.
+gripper_open_reading: 0.012
+gripper_shut_reading: 0.906
+
+# Guard: nothing but the gripper's hand -- flange, D415, wrist, mid-forearm, elbow -- within this many
+# metres of the printer's case, AMS or door glass (at the door angle last seen). Checked every tick.
+clearance_m: 0.02
+
+# Success: the door seen at 90 deg or more for 1 s (the training succeeds at 90).
+success_deg: 90
+success_hold_s: 1.0
+
+# The door angle is unknown once no camera has seen the handle for door_max_age_s: success can't fire.
+# The guard puts the door anywhere within door_rate_deg_s x (time since it was seen) of that angle
+# (from the episode's start: shut), within door_range_deg.
+door_max_age_s: 0.5
+door_rate_deg_s: 50       # the training's 99.9th percentile; 100 covers its brief kicks too
+door_range_deg: [0, 120]
+
+horizon: 4
+torch_threads: 1
+
+# Slow motion for the first runs (bring-up step 3): 2 = half speed, each 0.1 s policy step taking 0.2 s;
+# the policy sees each step as in training. Give --max-seconds 55 x this. 1 = full speed.
+time_scale: 2
+
+compliance: false
+control:
+  refill_fraction: 0.5      # with horizon 4 at 0.1 s: the next step is asked for 0.1 s after the last
+  crossfade_steps: 0        # each chunk starts at the previous target, so no blend is needed
+  max_episode_s: 55         # the training's 550 steps

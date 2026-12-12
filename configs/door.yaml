@@ -1,0 +1,71 @@
+# The cell set up for the PRINTER-DOOR policy: a reinforcement-learning policy trained in RoboSimStudio
+# (examples/10_ur5_cell/door_rl) that opens the 3D printer's door. Policy file:
+# configs/policy/door_rl.yaml. Runbook: docs/door-policy.md.
+#
+#   .venv-lerobot/bin/ur5vla run -c configs/door.yaml -p configs/policy/door_rl.yaml --start printer_view --shadow
+#
+# A separate master from configs/default.yaml on purpose: the joint limits, the TCP speed and the
+# gripper force below are this task's, and nothing here changes how the other configs run.
+include:
+  - sections/robot.yaml
+  - sections/cameras.yaml
+  - sections/control.yaml
+  - sections/safety.yaml
+  - sections/teleop.yaml
+  - sections/gripper.yaml
+  - sections/ft_sensor.yaml
+  - sections/leader.yaml
+  - sections/sim.yaml
+  - sections/logging.yaml
+
+cameras:
+  # The policy reads only the wrist D415's colour image (no depth: unreliable on the door glass).
+  # The base OAK is still recorded, for review. Only ONE OAK (two brown out the current USB hubs).
+  base2: null
+
+robot:
+  # The policy trained on a rigid arm. The policy file also sets `compliance: false`.
+  compliance: {enabled: false}
+
+gripper:
+  # The training's grip squeezes 15-48 N; 0.1 is about 41 N (20 + 0.1 x 215). The policy pushes the
+  # door rather than clamping it, so a low force is enough.
+  force: 0.1
+
+ft_sensor:
+  # Stated here, though these are the defaults, because the policy's inputs take the tool's weight
+  # off the Axia80 with them. Fitted on the 2026-11-06 door demo
+  # (episode 8): 1.324 kg, centre of mass (2.0, -2.6, 54.9) mm from the sensor's torque origin in the
+  # flange's axes; free-motion force 3.28 -> 0.71 N median after it. REFIT if anything on the tool
+  # changes (the training side's axia_twin.compensate does the fit).
+  tool_mass_kg: 1.324
+  tool_com_m: [0.0020, -0.0026, 0.0549]
+  # The window peaks the policy reads are per-axis extremes of readings averaged over 2 ms, the
+  # interval the simulator read its contact force at.
+  peak_bin_s: 0.002
+
+safety:
+  # No contact-force stop and no task workspace box here: both were removed on 2026-12-10, the user's
+  # call. The raw F/T limits (ft_limit_n / ft_limit_nm, the reading's norm, tool weight included) and
+  # the loose workspace box from sections/safety.yaml apply. That box's floor, z -0.05 at the
+  # fingertips, is below the table (z -0.0173 in base), so it does not keep the fingertips off the table.
+  #
+  # Joint limits. WRISTS 1-3 ARE AT THE UR5's OWN +-360 deg: the user's call (2026-12-10), to be
+  # decided from real testing. Base, shoulder and elbow: the tighter, per joint, of an earlier
+  # checkpoint's box and deploy.pt's (update 15900: 1024 sim episodes from printer_view, 100,054 steps,
+  # all randomisation) 0.1th-99.9th percentiles padded by 15 deg.
+  #   update 15900, deg:  min    p0.1   p99.9  max
+  #     base             -45.0  -41.1    7.7   14.1
+  #     shoulder        -151.4 -145.2  -37.9  -32.3
+  #     elbow           -141.5 -136.4  -58.5  -53.8
+  #     wrist 1         -173.0 -134.6   47.8   51.6
+  #     wrist 2           51.6   55.0  250.9  272.4
+  #     wrist 3         -170.8 -145.5   71.9   75.4
+  # The wrists go far outside the demos, and wrist 2 passes THROUGH 180 (the wrist singularity) in ~99%
+  # of episodes, peaking at 202-250 deg for ~2 s while the door passes ~42 deg. The tool cables
+  # (Axia80, D415 USB, Robotiq) have not been checked for these rotations.
+  # The start pose (printer_view) and the F/T calibration pose are inside these limits.
+  joint_min_deg: [-56, -160, -151.4, -360, -360, -360]
+  joint_max_deg: [22.7, -23, -20, 360, 360, 360]
+  # The policy's hand moves at up to 0.25 m/s and 60 deg/s; at the fingertips that is under 0.5 m/s.
+  max_tcp_speed_m_s: 0.5

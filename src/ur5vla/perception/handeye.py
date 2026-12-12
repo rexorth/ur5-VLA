@@ -165,6 +165,71 @@ class HandEye:
                    str(doc.get('solved_at', '')), str(doc.get('note', '')))
 
 
+@dataclass(frozen=True)
+class FixedCamera:
+    """A camera fixed in the cell (eye-to-hand): its pose in the robot base frame. `calibrated` is
+    False for an estimate -- e.g. read off the sim overlay by eye -- that must not be trusted to
+    millimetres."""
+    T_base_cam: np.ndarray          # (4, 4) camera frame (OpenCV optical axes) in the robot base frame
+    camera: str                     # the logical camera name it belongs to ("base")
+    calibrated: bool = True
+    residuals: Residuals | None = None
+    solved_at: str = ''
+    note: str = ''
+
+    def to_base(self, p_cam: np.ndarray) -> np.ndarray:
+        return apply(self.T_base_cam, p_cam)
+
+    def save(self, path: str | Path) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {'camera': self.camera, 'calibrated': self.calibrated,
+               'solved_at': self.solved_at or datetime.now(timezone.utc).isoformat(timespec='seconds'),
+               'note': self.note,
+               'T_base_cam': [[round(float(v), 9) for v in row] for row in self.T_base_cam]}
+        if self.residuals is not None:
+            doc['residuals'] = {k: (round(v, 4) if isinstance(v, float) else v)
+                                for k, v in vars(self.residuals).items()}
+        header = (f'# The `{self.camera}` camera\'s pose in the robot base frame (OpenCV optical axes).\n'
+                  + ('' if self.calibrated else '# AN ESTIMATE, NOT A CALIBRATION.\n'))
+        path.write_text(header + yaml.safe_dump(doc, sort_keys=False))
+        return path
+
+    @classmethod
+    def load(cls, path: str | Path) -> FixedCamera:
+        doc = _read_calibration(path)
+        if 'T_base_cam' not in doc:
+            raise CalibrationError(f'{path}: no `T_base_cam` (is this a fixed camera\'s calibration?)')
+        T = np.asarray(doc['T_base_cam'], dtype=float)
+        if T.shape != (4, 4):
+            raise CalibrationError(f'{path}: T_base_cam must be 4x4, got {T.shape}')
+        res = doc.get('residuals')
+        return cls(T, str(doc.get('camera', '')), bool(doc.get('calibrated', True)),
+                   Residuals(**res) if isinstance(res, dict) else None,
+                   str(doc.get('solved_at', '')), str(doc.get('note', '')))
+
+
+def _read_calibration(path: str | Path) -> dict:
+    path = Path(path)
+    try:
+        return yaml.safe_load(path.read_text()) or {}
+    except FileNotFoundError as exc:
+        raise CalibrationError(f'no camera calibration at {path}') from exc
+    except yaml.YAMLError as exc:
+        raise CalibrationError(f'{path}: {exc}') from exc
+
+
+def load_camera_pose(path: str | Path) -> HandEye | FixedCamera:
+    """A camera's calibration file, whichever kind: on the arm (T_flange_cam) or fixed (T_base_cam)."""
+    doc = _read_calibration(path)
+    if 'T_flange_cam' in doc:
+        return HandEye.load(path)
+    if 'T_base_cam' in doc:
+        return FixedCamera.load(path)
+    raise CalibrationError(f'{path}: neither `T_flange_cam` (a camera on the arm) nor `T_base_cam` '
+                           f'(a camera fixed in the cell)')
+
+
 # Motion pairs whose relative rotation is smaller than this say almost nothing about the mounting
 # and make the solve ill-conditioned, so they are left out.
 MIN_PAIR_ROT_DEG = 5.0

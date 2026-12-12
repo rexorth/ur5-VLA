@@ -1,0 +1,23 @@
+# Replay a recorded demo ON THE REAL ARM (no policy server, no GPU, no prompt).
+# The replay backend feeds the episode's recorded chunks back in order -- the original
+# ABSOLUTE joint + gripper targets, re-timed to the live loop -- through the normal control loop,
+# so the arm re-executes the demo. Handy for filming a clean "robot video" for RoboSimStudio.
+#
+# RUN (real robot; moves to the recorded start pose first, then replays):
+#   ur5vla prepare -c configs/cell.yaml                                  # zero the F/T sensor (compliance below)
+#   ur5vla run -c configs/cell.yaml -p configs/policy/replay_door_open.yaml --start printer_view -y
+#
+# REQUIREMENTS / GOTCHAS:
+#   * The 3D printer + door must be in the SAME physical spot as when ep_008 was recorded
+#     (2026-11-06): replay reproduces absolute arm poses, so a moved printer = a missed handle.
+#   * --start printer_view is required: the targets are absolute and the opening crossfade
+#     trips the step limit if the arm starts elsewhere (replay.py docstring).
+#   * Supervise with the e-stop in hand -- the arm grasps and swings a real door.
+backend: replay
+episode: /data/ur5VLA-data/20261106-031031_demo/ep_008   # door OPEN, success, ~53 s. Change for other eps:
+                                                         #   ep_009 = door CLOSE (same session)
+camera_map: {}            # replay needs no cameras; film on your phone instead
+latency_s: 0.0
+control: {refill_fraction: 0.5, crossfade_steps: 10, max_episode_s: 120}
+compliance: true          # match the recording (admittance). Needs the F/T sensor zeroed -> run `prepare` first.
+                          # Set false for a simpler stiff, no-sensor replay (riskier on door contact).

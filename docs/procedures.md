@@ -1206,7 +1206,7 @@ uv run scripts/serve_policy.py [--port=8000] [--default_prompt="..."] [--record]
 
 | Key | Backend | Meaning |
 |---|---|---|
-| `backend` | both | `openpi`, `lerobot` or `replay` |
+| `backend` | both | `openpi`, `lerobot`, `replay` or `door`, or `package.module:Class` for a backend of your own (a `PolicyBackend` subclass) |
 | `host`, `port` | both | Where the server listens |
 | `action_hz` | both | Rate of the training data's actions; sets the chunk's step spacing |
 | `camera_map` | both | Logical camera (`base`, `wrist`) → the policy's camera name |
@@ -1233,6 +1233,11 @@ uv run scripts/serve_policy.py [--port=8000] [--default_prompt="..."] [--record]
 | `lerobot_pi05_base.yaml` | Plumbing test only, against the bfloat16 base copy; never run it on the arm |
 | `openpi_ur5_finetuned.yaml` | Template for an openpi model trained on this cell's data |
 | `lerobot_ur5_finetuned.yaml` | Template for a LeRobot model trained on this cell's data |
+| `door_rl.yaml` | The printer-door RL policy (in-process, no server; with `-c configs/door.yaml`). Its own runbook: [door-policy.md](door-policy.md) |
+
+`ur5vla run --shadow` runs any policy on the live sensors, with every safety check, but sends the
+arm and gripper nothing during an episode; the commands it would have sent are recorded. The moves to
+the calibration and start poses before each episode still happen, after confirmation.
 
 ### 6.4 `ur5vla policy-check`
 
