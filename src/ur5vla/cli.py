@@ -4,6 +4,7 @@
     ur5vla cameras      -c configs/cell.yaml                       camera fps / drops / frame age
     ur5vla gripper      -c configs/cell.yaml [--activate | --open | --close | --to 0.5]
     ur5vla move         -c configs/cell.yaml (--pose NAME | --q J1 J2 J3 J4 J5 J6)   moveJ there, checked
+    ur5vla probe-table  -c configs/cell.yaml [--table-z M]   lower the closed gripper onto the table, measure its length
     ur5vla policy-check -c configs/cell.yaml -p configs/policy/openpi.yaml   query, no motion
     ur5vla run          -c configs/cell.yaml -p configs/policy/openpi.yaml --prompt "..."
 
@@ -48,7 +49,7 @@ import numpy as np
 
 from . import collect as collect_mod
 from . import config as config_mod
-from . import convert, panels, printer_pose, sessionlog, workspace
+from . import convert, panels, printer_pose, probe, sessionlog, workspace
 from .cameras import CameraSource, build_cameras
 from .control import ControlLoop, SafetyLayer
 from .control.safety import cause, describe
@@ -61,7 +62,8 @@ from .recording import EpisodeRecorder
 from .skills.pickplace import SkillError
 from .robot import ArmError, RobotNotReady, make_arm, make_ft_sensor, make_gripper, make_io
 from .robot.io import LEGEND as IO_LEGEND, SETTABLE_HELP as IO_SETTABLE, parse_setting
-from .robot.kinematics import tool_point
+from .robot.ft_sensor import ToolWeight
+from .robot.kinematics import fk, tool_point
 from .types import ROBOT_MODES, SAFETY_MODES
 
 log = logging.getLogger('ur5vla')
@@ -1530,6 +1532,94 @@ def cmd_move(args) -> int:
         arm.close()
 
 
+def cmd_probe_table(args) -> int:
+    cfg = _load(args)
+    for what, kind in (('F/T sensor', cfg.ft_sensor.type), ('gripper', cfg.gripper.type)):
+        if kind == 'none':
+            print(f'probe-table needs the {what}: set its type in the cell file', file=sys.stderr)
+            return 2
+    table_z = probe.TABLE_Z_M if args.table_z is None else args.table_z
+    arm, gripper = make_arm(cfg.robot), make_gripper(cfg.gripper, cfg.robot.dry_run)
+    ft = make_ft_sensor(cfg.ft_sensor, cfg.robot.dry_run)
+    try:
+        _connect_arm(cfg, arm)
+        gripper.connect()
+        ft.connect()
+        q = arm.read_state().q
+        tilt = probe.tilt_deg(q)
+        if tilt > probe.MAX_TILT_DEG:
+            print(f'the tool is {tilt:.1f} deg from pointing straight down (limit {probe.MAX_TILT_DEG:.0f} '
+                  f'deg): point it down first (ur5vla move)')
+            return 1
+        above = fk(q)[2, 3] - printer_pose.TIP_M * math.cos(math.radians(tilt)) - table_z
+        low, high = probe.START_ABOVE_MIN_M, probe.START_ABOVE_MAX_M
+        if not low <= above <= high:
+            print(f'the fingertips ({printer_pose.TIP_M * 1000:.0f} mm past the flange, a guess) would be '
+                  f'{above * 1000:.0f} mm above the table (z {table_z * 1000:.0f} mm), not {low * 1000:.0f} '
+                  f'to {high * 1000:.0f} mm. Move the flange '
+                  f'{((low + high) / 2 - above) * 1000:+.0f} mm in z first (ur5vla move, teleop or freedrive).')
+            return 1
+        travel = above + probe.PAST_GUESS_M
+        if not _confirm(f'close the gripper, then lower the tool {probe.SPEED_M_S * 1000:.0f} mm/s until it '
+                        f'feels {probe.THRESHOLD_N:.0f} N (at most {travel * 1000:.0f} mm: '
+                        f'{probe.PAST_GUESS_M * 1000:.0f} mm past where the guessed fingertips meet the table), '
+                        f'then back up?', args.yes):
+            return 1
+        gripper.command(1.0)
+        _wait_until_still(gripper)
+        reading = gripper.reading()
+        if gripper.fault() or (reading is not None and (reading.object_detected
+                                                         or reading.motion == 'contact while closing')):
+            print(f'the gripper stopped on something while closing ({gripper.fault() or "object detected"}): '
+                  f'clear the fingers first')
+            return 1
+        safety = SafetyLayer(cfg.safety, cfg.robot.period_s, tool=ToolWeight.from_config(cfg.ft_sensor))
+        result = probe.probe_down(arm, ft, safety, max_travel_m=travel)
+        return _probe_report(cfg, result, table_z, travel)
+    finally:
+        ft.close()
+        gripper.close()
+        arm.close()
+
+
+def _probe_report(cfg: config_mod.RunConfig, result: probe.Probe, table_z: float, travel: float) -> int:
+    if not result.retracted:
+        print(f'WARNING: the arm is not back at the start ({result.detail})')
+    if result.outcome == 'stopped':
+        print(f'stopped: {result.detail}')
+        return 1
+    if result.outcome == 'no_contact':
+        peak = max((s.force_n for s in result.samples), default=0.0)
+        print(f'no contact: the force stayed under {probe.THRESHOLD_N:.0f} N (peak {peak:.2f} N) over '
+              f'{travel * 1000:.0f} mm. The table is lower than z {table_z * 1000:.0f} mm, or '
+              f'the F/T sensor does not feel the fingertips.')
+        return 1
+    contact = probe.contact_height(result.samples)
+    at = contact.flange_z_at_zero_force_m
+    print(f'flange z at {probe.THRESHOLD_N:.0f} N: {contact.flange_z_at_threshold_m * 1000:.2f} mm')
+    if at is None:
+        print('too few samples between the first touch and the threshold for a zero-force fit: using the '
+              'threshold height (it reads the length a little short)')
+        at = contact.flange_z_at_threshold_m
+    else:
+        print(f'flange z at zero force (line through the onset): {at * 1000:.2f} mm, '
+              f'stiffness {contact.stiffness_n_per_mm:.2f} N/mm')
+    length = probe.tip_length_m(at, table_z, result.start_q)
+    print(f'fingertip length: {length * 1000:.1f} mm past the flange, with the table at z {table_z * 1000:.1f} mm '
+          f'(CAD guess {printer_pose.TIP_M * 1000:.0f} mm, {(length - printer_pose.TIP_M) * 1000:+.1f} mm). '
+          f'It is only as good as that table height.\n'
+          f'use it: ur5vla locate-printer --tip-m {length:.4f} ...')
+    path = Path(cfg.logging.root) / 'probe' / f'{time.strftime("%Y%m%d-%H%M%S")}.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        'table_z_m': table_z, 'threshold_n': probe.THRESHOLD_N, 'tip_m': length,
+        'flange_z_at_threshold_m': contact.flange_z_at_threshold_m,
+        'flange_z_at_zero_force_m': contact.flange_z_at_zero_force_m, 'start_q': result.start_q.tolist(),
+        'samples': [dataclasses.asdict(s) for s in result.samples]}, indent=1))
+    print(f'saved the samples to {path}')
+    return 0
+
+
 def cmd_demo(args) -> int:
     cfg = _load(args)
     scenarios, rounds, scheduled = _demo_schedule(args, cfg)
@@ -2597,6 +2687,13 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument('--q', nargs=6, type=float, metavar='DEG',
                         help='six joint angles in degrees, base to wrist 3')
     p.add_argument('-y', '--yes', action='store_true', help='move without asking')
+    p = add('probe-table', cmd_probe_table, dry=True)
+    p.add_argument('--table-z', type=float, metavar='M',
+                   help=f'the table\'s height in the base frame, metres (default {probe.TABLE_Z_M}: the wrist '
+                        f'camera\'s plane fit). The tool must start pointing down with the guessed '
+                        f'fingertips {probe.START_ABOVE_MIN_M * 1000:.0f} to {probe.START_ABOVE_MAX_M * 1000:.0f} '
+                        f'mm above it')
+    p.add_argument('-y', '--yes', action='store_true', help='close the gripper and lower the tool without asking')
     p = add('workspace', cmd_workspace, dry=True)
     p.add_argument('--margin', type=float, default=0.0, metavar='M',
                    help='grow the box by M metres on every side (default 0)')

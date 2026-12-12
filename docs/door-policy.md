@@ -233,6 +233,13 @@ also prints the `printer:` line that puts the model handle on the touched handle
 A wrong `TIP_M` moves the fitted printer along the tool's direction, by the same amount. To use a
 different length, give it with `--tip-m L`.
 
+`ur5vla probe-table -c configs/door.yaml` measures the length. Point the tool straight down with the
+fingertips 5 to 50 mm above the table, then run it. It closes the gripper, asks, and lowers the tool at
+5 mm/s until the F/T sensor reads 2 N more than it did at the start. It then goes back up and prints the
+`--tip-m` value. It stops at most 15 mm past where a 262 mm fingertip would meet the table. It never
+tares the F/T sensor. The length is measured against the table height `--table-z`, which defaults to
+-14 mm, the wrist camera's plane fit of the table.
+
 Every session saves its touches, with the joint angles of each, to
 `<logging.root>/printer_pose/<time>.json`. To recompute a saved session without the robot, for example
 after a change to the printer model, run:
