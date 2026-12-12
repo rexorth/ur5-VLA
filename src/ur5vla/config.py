@@ -119,6 +119,15 @@ class RobotConfig:
         if not isinstance(self.start_poses, dict):
             raise ConfigError('robot.start_poses must map names to poses, e.g. {printer: [0, -90, 90, -90, -90, 0]}')
         for name, q in self.start_poses.items():
+            # YAML reads an unquoted 1 as a number and on/off, yes/no as booleans, while --start NAME is
+            # always a string: such a pose could never be picked. str() can't repair it (on is already
+            # True), so ask for the quotes.
+            if isinstance(name, bool):
+                raise ConfigError('robot.start_poses: quote the names on/off, yes/no and true/false '
+                                  '("on": [...]); YAML reads them as booleans')
+            if not isinstance(name, str):
+                raise ConfigError(f'robot.start_poses: quote the name {name} ("{name}": [...]); YAML reads it '
+                                  f'as a {"number" if isinstance(name, (int, float)) else type(name).__name__}')
             if not isinstance(q, (list, tuple)) or len(q) != 6:
                 raise ConfigError(f'robot.start_poses.{name} needs 6 values')
 

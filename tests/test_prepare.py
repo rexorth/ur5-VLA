@@ -154,6 +154,20 @@ def test_start_poses_need_six_joints():
         config_mod.parse({'robot': {'start_poses': {'short': [0, 1, 2]}}})
 
 
+@pytest.mark.parametrize('poses, start, message', [
+    ('{1: [0, -90, 90, -90, -90, 0]}', '1', 'quote the name 1 ("1": [...]); YAML reads it as a number'),
+    ('{home: [0, -90, 90, -90, -90, 0], on: [0, -90, 90, -90, -90, 0]}', 'nowhere',
+     'quote the names on/off, yes/no and true/false ("on": [...]); YAML reads them as booleans'),
+])
+def test_a_start_pose_name_yaml_reads_as_a_number_or_boolean_must_be_quoted(tmp_path, capsys, poses, start,
+                                                                           message):
+    path = tmp_path / 'poses.yaml'
+    path.write_text(f'include: [{DRY_RUN}]\nrobot:\n  start_poses: {poses}\n')
+    policy = Path(__file__).parents[1] / 'configs' / 'policy' / 'replay_sine.yaml'
+    assert cli.main(['run', '-c', str(path), '-p', str(policy), '--dry-run', '-y', '--start', start]) == 2
+    assert message in capsys.readouterr().err
+
+
 def test_run_zeroes_the_sensor_at_the_calibration_pose_before_each_episode_too(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     moves, _ = spy_moves(monkeypatch)
