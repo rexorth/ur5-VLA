@@ -286,6 +286,62 @@ def run_tag_printer(monkeypatch, tmp_path, world, argv):
     return args.fn(args)
 
 
+def _printer_line(out):
+    """x, y, yaw_deg from the `printer:` line the command prints for the policy file."""
+    line = next(ln for ln in out.splitlines() if ln.startswith('printer:'))
+    p = yaml.safe_load(line)['printer']
+    return p['x'], p['y'], p['yaw_deg']
+
+
+@needs_runtime
+def test_the_command_registers_then_finds_a_moved_printer(monkeypatch, tmp_path, capsys):
+    from ur5vla.policy.door import load_runtime
+    x, y, yaw = _policy_printer()
+    z = float(load_runtime(str(RUNTIME)).NOMINAL_ORIGIN[2])
+    world = TagWorld(printer_tag.pose_matrix(x, y, z, math.radians(yaw)))
+    assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0, \
+        capsys.readouterr()
+    assert (tmp_path / 'runs' / 'printer_tag' / 'registration.json').is_file()
+    capsys.readouterr()
+
+    moved = (x + 0.015, y - 0.010, yaw + 1.5)
+    world.T_base_printer = printer_tag.pose_matrix(moved[0], moved[1], z, math.radians(moved[2]))
+    assert run_tag_printer(monkeypatch, tmp_path, world, ['locate']) == 0, capsys.readouterr()
+    gx, gy, gyaw = _printer_line(capsys.readouterr().out)
+    assert abs(gx - moved[0]) < 0.002 and abs(gy - moved[1]) < 0.002
+    assert abs((gyaw - moved[2] + 180) % 360 - 180) < 0.3
+
+
+# Printer moves after registration (mm, mm, deg), within the 4 cm and 6 deg the policy trained with.
+SWEEP = [(0, 0, 1.5), (0, 0, -1.5), (20, 0, 0), (0, -20, 0), (-15, 10, -1.5), (30, -20, 3), (-25, 30, -4)]
+
+
+@needs_runtime
+def test_the_command_finds_the_printer_after_each_of_several_moves(monkeypatch, tmp_path, capsys):
+    """One 80 mm tag, square on, 0.45 m from the camera, ~0.5 m from the printer origin: the case where
+    the tag's own rotation is poorly seen and the lever to the printer origin multiplies it."""
+    from ur5vla.policy.door import load_runtime
+    x, y, yaw = _policy_printer()
+    z = float(load_runtime(str(RUNTIME)).NOMINAL_ORIGIN[2])
+    world = TagWorld(printer_tag.pose_matrix(x, y, z, math.radians(yaw)))
+    assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0
+    capsys.readouterr()
+    found = []
+    for dx, dy, dyaw in SWEEP:
+        moved = (x + dx / 1000, y + dy / 1000, yaw + dyaw)
+        world.T_base_printer = printer_tag.pose_matrix(moved[0], moved[1], z, math.radians(moved[2]))
+        rc = run_tag_printer(monkeypatch, tmp_path, world, ['locate'])
+        out = capsys.readouterr().out
+        if rc != 0:
+            found.append(f'{(dx, dy, dyaw)}: exit {rc}')
+            continue
+        gx, gy, gyaw = _printer_line(out)
+        mm = math.hypot(gx - moved[0], gy - moved[1]) * 1000
+        deg = abs((gyaw - moved[2] + 180) % 360 - 180)
+        found.append(f'{(dx, dy, dyaw)}: {mm:.1f} mm, {deg:.2f} deg' + ('' if mm < 2 and deg < 0.2 else '  <--'))
+    assert not any('<--' in f or 'exit' in f for f in found), '\n'.join(found)
+
+
 def test_the_command_says_so_when_no_tag_is_seen(monkeypatch, tmp_path, capsys):
     world = TagWorld(printer_tag.pose_matrix(0.9, -0.2, 0.0, math.pi))
     reg = printer_tag.register([Observation(CLI_Q, 0, invert(CLI_HANDEYE.base_from_camera(CLI_Q)) @ world.T_base_printer
