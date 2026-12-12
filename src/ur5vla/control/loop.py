@@ -5,7 +5,8 @@ Execution thread (robot rate, 8 ms on the CB3): read state, check it, sample the
 the command, servoJ. It never waits on the network or a GPU.
 
 Inference thread: when less than `refill_fraction` of the last chunk is left, build an
-Observation from the latest frames and state, call backend.infer(), merge the chunk.
+Observation from the latest frames and state, call backend.infer(), merge the chunk. After a hold
+it first waits for the arm to stop (STOPPED_QD_RAD_S), so the observation shows where it stopped.
 
 What stops the arm:
   HOLD (servoStop, resumes by itself once fresh data arrives):
@@ -69,6 +70,18 @@ SOFT_VIOLATIONS = frozenset({'force', 'torque', 'torque_estimate', 'contact_forc
                              'joint_limit', 'step', 'tcp_speed', 'workspace', 'tracking'})
 # A NaN/inf target can never be sent to servoJ, so 'ignore' cannot drive on it: it holds instead.
 UNSENDABLE = frozenset({'invalid_target'})
+
+# After a hold the arm runs on for a moment past where servoStop caught it. The observation that
+# carries `held`, from which a backend like the door chain restarts, waits until no joint moves faster
+# than STOPPED_QD_RAD_S, for at most STOP_WAIT_MAX_S; the buffer's hold point moves there too.
+# 0.01 rad/s (0.6 deg/s): from that speed the arm coasts 0.005 mrad even at 10 rad/s^2, nothing next
+# to the 0.02 rad step limit, and it is well above a still arm's noise (`_wait_still` in cli.py
+# takes under 0.1 deg/s as still).
+STOPPED_QD_RAD_S = 0.01
+# 0.5 s: twice the stop from the step limit's top speed (0.02 rad per 8 ms tick, 2.5 rad/s) at
+# 10 rad/s^2. servoStop's real deceleration is set on the tool (m/s^2), not per joint, and has not
+# been measured. Past the cap the observation is taken anyway and `still_moving` is logged.
+STOP_WAIT_MAX_S = 0.5
 
 
 class Mode(IntEnum):
@@ -482,6 +495,8 @@ class ControlLoop:
         chunk_s: float | None = None
         errors_in_a_row = 0
         last_accepted_resets = self.buffer.resets
+        rested = None                   # the reset count at which the arm was last seen at rest
+        rest_deadline: float | None = None
         while running.is_set():
             now = time.monotonic()
             remaining = self.buffer.remaining_s(now)
@@ -490,6 +505,26 @@ class ControlLoop:
                 time.sleep(min(remaining - threshold, 0.005))
                 continue
             resets = self.buffer.resets
+            if resets != last_accepted_resets and resets != rested:
+                # The next observation carries `held`. The buffer was reset where servoStop caught the
+                # arm, which runs on for a moment: wait until it stops (STOPPED_QD_RAD_S), then move
+                # the hold point there, so neither a backend restarting from obs.q (the door chain)
+                # nor a chunk crossfading from the hold point aims behind the arm. Nothing has been
+                # merged since that reset (an accepted merge would have moved last_accepted_resets).
+                state = self._state
+                speed = float(np.abs(state.qd).max())
+                if rest_deadline is None:
+                    rest_deadline = now + STOP_WAIT_MAX_S
+                if speed > STOPPED_QD_RAD_S and now < rest_deadline:
+                    time.sleep(0.005)
+                    continue
+                if speed > STOPPED_QD_RAD_S:
+                    log.warning('the arm still moves at %.3f rad/s %.1f s after a hold; observing it anyway',
+                                speed, STOP_WAIT_MAX_S)
+                    rec.log_event('still_moving', qd_max=speed)
+                self.buffer.reset(state.q, state.gripper)
+                resets = rested = self.buffer.resets
+                rest_deadline = None
             obs, why = self._build_observation(prompt, now, held=resets != last_accepted_resets)
             if obs is None:
                 if not self._stale.is_set():

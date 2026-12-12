@@ -10,7 +10,7 @@ from ur5vla import config as config_mod
 from ur5vla.cameras import build_cameras
 from ur5vla.cameras.base import ThreadedCamera
 from ur5vla.control import ControlLoop, Mode
-from ur5vla.control.loop import SOFT_VIOLATIONS, UNSENDABLE
+from ur5vla.control.loop import SOFT_VIOLATIONS, STOPPED_QD_RAD_S, UNSENDABLE
 from ur5vla.control.safety import Violation
 from ur5vla.policy import build_backend
 from ur5vla.policy.base import PolicyBackend
@@ -505,3 +505,152 @@ def test_nan_gripper_target_ignore_holds_and_keeps_running(tmp_path):
     assert result.end_reason == 'timeout', result
     assert gripper.commands and np.all(np.isfinite(gripper.commands)), gripper.commands
     assert 'violation' in [e['reason'] for e in read_jsonl(ep / EVENTS) if e['kind'] == 'hold']
+
+
+# --- after a hold: the arm coasts on; a target refused while not servoing ---
+
+ROBOT = config_mod.parse({'robot': {'dry_run': True}}).robot
+
+
+class CoastingArm(SimArm):
+    """servoStop slows each joint at `decel` rad/s^2 instead of stopping it dead (SimArm), as a real
+    arm runs on for a moment after servoStop."""
+    def __init__(self, cfg, decel=10.0):
+        super().__init__(cfg)
+        self.decel, self.coasting = decel, False
+
+    def _advance(self):
+        if not self.coasting:
+            return super()._advance()
+        now = time.monotonic()
+        dt, self._t = now - self._t, now
+        v = np.sign(self._qd) * np.maximum(np.abs(self._qd) - self.decel * dt, 0.0)
+        self._q = self._q + 0.5 * (self._qd + v) * dt
+        self._qd, self._target = v, self._q.copy()
+        self.coasting = bool(v.any())
+
+    def servo_j(self, q):
+        self._advance()
+        self.coasting = False
+        super().servo_j(q)
+
+    def servo_stop(self):
+        self._advance()
+        self.coasting = True
+        return self.program_running
+
+
+class NeverStillArm(SimArm):
+    """Reads 0.05 rad/s on every joint, moving or not: a speed that never settles."""
+    def read_state(self):
+        state = super().read_state()
+        state.qd = state.qd + 0.05
+        return state
+
+
+class DoorShaped(PolicyBackend):
+    """Shaped like the door chain: each chunk runs wrist 3 from the last target to the next over 0.1 s
+    (0.5 rad/s) and holds there. It steps on from its own target, and restarts from the arm only on a
+    held observation. Calls in `jumps` also move joint 0 by 0.3 rad: a target the step limit refuses."""
+    def __init__(self, jumps=()):
+        self.jumps = set(jumps)
+        self.reset()
+
+    def connect(self):
+        return PolicyInfo('door-shaped', 4, 0.1, [])
+
+    def reset(self):
+        self.n, self.q, self.seen = 0, None, []
+
+    def infer(self, obs):
+        self.n += 1
+        self.seen.append(obs)
+        if self.q is None or obs.held:
+            self.q = obs.q.copy()
+        if self.n in self.jumps:
+            self.q[0] += 0.3
+        q_from = self.q.copy()
+        self.q[5] += 0.05
+        return ActionChunk(np.stack([q_from, self.q, self.q, self.q]), np.zeros(4), 0.1, time.monotonic())
+
+    def close(self):
+        pass
+
+
+def q_at(ep, t):
+    """The arm's joints at the first tick at or after time t."""
+    ticks = np.load(ep / TICKS)
+    return ticks['q'][np.searchsorted(ticks['t'], t)]
+
+
+def test_the_held_observation_waits_for_the_arm_to_stop(tmp_path):
+    # Call 5's jump holds the arm (pause) with wrist 3 at 0.5 rad/s; it then coasts for ~50 ms.
+    backend = DoorShaped(jumps={5})
+    result, ep, _ = run(tmp_path, {}, backend, seconds=1.5, arm=CoastingArm(ROBOT), on_violation='pause',
+                        control={'crossfade_steps': 0})
+    held = [o for o in backend.seen if o.held]
+    resume = [e['t'] for e in read_jsonl(ep / EVENTS) if e['kind'] == 'resume']
+    assert result.end_reason == 'timeout' and held and resume, result
+    assert np.abs(held[0].qd).max() <= STOPPED_QD_RAD_S
+    np.testing.assert_allclose(q_at(ep, resume[0]), held[0].q, atol=1e-3)     # restarts where the arm is
+
+
+def test_the_wait_for_the_arm_to_stop_is_capped(tmp_path):
+    backend = DoorShaped(jumps={5})
+    result, ep, _ = run(tmp_path, {}, backend, seconds=1.5, arm=NeverStillArm(ROBOT), on_violation='pause',
+                        control={'crossfade_steps': 0})
+    kinds = events(ep)
+    assert result.end_reason == 'timeout' and 'still_moving' in kinds and 'resume' in kinds, result
+
+
+class QuietCamera(ThreadedCamera):
+    """30 fps, except none while time.monotonic() < quiet_until."""
+    def __init__(self, name):
+        super().__init__(name)
+        self._seq, self.quiet_until = 0, 0.0
+
+    def _open(self):
+        pass
+
+    def _grab(self):
+        time.sleep(1 / 30)
+        if time.monotonic() < self.quiet_until:
+            return None
+        self._seq += 1
+        return Frame(np.zeros((48, 64, 3), np.uint8), None, time.monotonic(), self._seq)
+
+    def _close(self):
+        pass
+
+
+class Ramp(PolicyBackend):
+    """Like a VLA: each chunk is 1 s of targets from the observed joints, wrist 3 at 0.3 rad/s,
+    crossfaded into the trajectory. Call 2 of an episode silences the camera for 0.6 s, mid-motion."""
+    def __init__(self, camera):
+        self.camera, self.n = camera, 0
+
+    def connect(self):
+        return PolicyInfo('ramp', 15, 1 / 15, ['base'])
+
+    def infer(self, obs):
+        self.n += 1
+        if self.n == 2:
+            self.camera.quiet_until = time.monotonic() + 0.6
+        q = obs.q + np.arange(15)[:, None] / 15 * 0.3 * np.eye(6)[5]
+        return ActionChunk(q, np.zeros(15), 1 / 15, obs.t)
+
+    def reset(self):
+        self.n = 0
+
+    def close(self):
+        pass
+
+
+def test_a_crossfade_after_a_hold_starts_where_the_arm_stopped(tmp_path):
+    # The stale camera holds the arm at ~0.25 rad/s, and it coasts ~0.03 rad past where servoStop caught
+    # it: a first resume target from there is over the step limit (0.02 rad) and stops the episode.
+    camera = QuietCamera('base')
+    result, ep, _ = run(tmp_path, {'base': {'type': 'synthetic'}}, Ramp(camera), seconds=2.0,
+                        cameras={'base': camera}, arm=CoastingArm(ROBOT, decel=1.0))
+    assert result.end_reason == 'timeout', result
+    assert result.holds == 1 and 'resume' in events(ep)

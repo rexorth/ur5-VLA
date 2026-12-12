@@ -495,7 +495,10 @@ watches for the end. Tuned by `control:` and `safety:`.
      last target, so the arm settles on it. If the controller refuses it, that is a stop;
   6. log the tick, and sleep out the rest of the period.
 - **Modes.** IDLE (no trajectory yet), SERVO, HOLD and STOPPED. A **hold** calls servoStop, resets
-  the buffer to the current pose and resumes by itself when fresh frames and a chunk arrive. A
+  the buffer to the current pose and resumes by itself when fresh frames and a chunk arrive. The
+  arm runs on for a moment after servoStop, so the next observation (it carries `held`) waits until
+  no joint moves faster than 0.01 rad/s, for at most 0.5 s (`still_moving` in the events past
+  that), and the buffer's hold point moves to where the arm stopped. A
   **stop** calls servoStop and ends the episode as `safety` (or `estop`), with the reason in words
   in the log. Steps are never clipped to stay within a limit.
 - **Inference thread.** Asks for the next chunk when less than `refill_fraction` of the last
