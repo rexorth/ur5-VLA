@@ -10,17 +10,20 @@ configs/calibration (which git ignores), so the tests do not depend on the cell'
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
+import yaml
 
-from ur5vla import collect, printer_tag
+from ur5vla import cli, collect, printer_tag
 from ur5vla.perception import tags
 from ur5vla.perception.handeye import HandEye, invert, transform
 from ur5vla.printer_tag import Observation, Registration
 from ur5vla.robot import ik
 from ur5vla.robot.kinematics import fk
-from ur5vla.types import CameraIntrinsics
+from ur5vla.types import CameraIntrinsics, Frame, RobotState
 
 pytest.importorskip('cv2', reason='perception needs OpenCV (the `cameras` extra)')
 
@@ -195,3 +198,107 @@ def test_rendered_images_go_through_the_real_detector_to_the_printer_pose():
     mm, deg = errors(got, moved)
     # One flat tag 36 mm wide at ~30 cm: a few mm and a degree or two is what the planar ambiguity allows.
     assert mm < 6 and deg < 3, f'{mm:.1f} mm, {deg:.2f} deg'
+
+
+# ---- the command, end to end: a stub arm and a stub wrist camera that renders the tag ----
+
+CLI_CONFIG = Path(__file__).resolve().parents[1] / 'configs' / 'door.yaml'
+CLI_POLICY = Path(__file__).resolve().parents[1] / 'configs' / 'policy' / 'door_rl.yaml'
+RUNTIME = Path('/home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/door_policy_runtime.py')
+needs_runtime = pytest.mark.skipif(not RUNTIME.is_file(), reason='the RoboSimStudio door_rl runtime is not here')
+CLI_INTR = CameraIntrinsics(fx=600.0, fy=600.0, cx=320.0, cy=240.0, width=640, height=480)
+CLI_TAG_M = 0.08
+CLI_Q = np.deg2rad([-19.49, -42.49, -91.12, -72.28, 93.36, -3.33])     # printer_view
+# the wrist camera: 6 cm off the flange, looking along the tool
+CLI_HANDEYE = HandEye(transform(np.eye(3), [0.0, 0.06, 0.03]), 'wrist')
+
+
+def _policy_printer():
+    p = yaml.safe_load(CLI_POLICY.read_text())['printer']
+    return p['x'], p['y'], p['yaw_deg']
+
+
+class TagWorld:
+    """Where the printer is; the tag rides on it. The tag sits 0.45 m in front of the wrist camera at
+    printer_view, facing it, wherever the printer is at registration."""
+    def __init__(self, T_base_printer):
+        T_bc = CLI_HANDEYE.base_from_camera(CLI_Q)
+        T_ct = transform(cv2.Rodrigues(np.array([np.pi, 0.0, 0.0]))[0], [0.01, -0.02, 0.45])
+        self.T_printer_tag = invert(T_base_printer) @ T_bc @ T_ct
+        self.T_base_printer = T_base_printer
+        self.blank = False
+
+    def image(self, q):
+        if self.blank:
+            return np.full((480, 640, 3), 255, np.uint8)
+        T_ct = invert(CLI_HANDEYE.base_from_camera(q)) @ self.T_base_printer @ self.T_printer_tag
+        rvec, _ = cv2.Rodrigues(T_ct[:3, :3])
+        corners = tags.TagLayout({0: (0.0, 0.0)}, CLI_TAG_M).corners_3d(0)
+        px, _ = cv2.projectPoints(corners, rvec, T_ct[:3, 3], CLI_INTR.matrix, CLI_INTR.dist)
+        dic = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, tags.APRILTAG_36H11))
+        n = 240
+        marker = cv2.aruco.generateImageMarker(dic, 0, n)
+        # the marker image includes the black border: map its outer square onto the tag's corners
+        H = cv2.getPerspectiveTransform(np.float32([[0, 0], [n, 0], [n, n], [0, n]]),
+                                        px.reshape(4, 2).astype(np.float32))
+        img = cv2.warpPerspective(marker, H, (640, 480), borderValue=255)
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+
+
+class WristCamera:
+    def __init__(self, world):
+        self.world, self.seq = world, 0
+
+    def intrinsics(self):
+        return CLI_INTR
+
+    def latest(self):
+        self.seq += 1
+        return Frame(self.world.image(CLI_Q), None, 0.0, self.seq)
+
+
+class StillArm:
+    def connect(self, receive_only=False):
+        assert receive_only, 'tag-printer takes no control of the arm without --views'
+
+    def read_state(self):
+        return RobotState(t=0.0, q=CLI_Q.copy(), qd=np.zeros(6), tcp_pose=np.zeros(6), wrench=None)
+
+    def close(self):
+        pass
+
+
+def run_tag_printer(monkeypatch, tmp_path, world, argv):
+    handeye_file = CLI_HANDEYE.save(tmp_path / 'wrist_handeye.yaml')
+    real_load = cli._load
+
+    def load(args):
+        cfg = real_load(args)
+        cfg.logging.root = str(tmp_path / 'runs')       # never the real log directory
+        return cfg
+
+    monkeypatch.setattr(cli, '_load', load)
+    monkeypatch.setattr(cli, '_start_cameras', lambda cfg, names, **kw: {'wrist': WristCamera(world)})
+    monkeypatch.setattr(cli, '_stop_cameras', lambda cams: None)
+    monkeypatch.setattr(cli, 'make_arm', lambda cfg: StillArm())
+    args = cli.build_parser().parse_args(['tag-printer', *argv, '-c', str(CLI_CONFIG), '-p', str(CLI_POLICY),
+                                          '--handeye', str(handeye_file), '--frames', '3'])
+    return args.fn(args)
+
+
+def test_the_command_says_so_when_no_tag_is_seen(monkeypatch, tmp_path, capsys):
+    world = TagWorld(printer_tag.pose_matrix(0.9, -0.2, 0.0, math.pi))
+    reg = printer_tag.register([Observation(CLI_Q, 0, invert(CLI_HANDEYE.base_from_camera(CLI_Q)) @ world.T_base_printer
+                                @ world.T_printer_tag, 0.1)], CLI_HANDEYE, world.T_base_printer, CLI_TAG_M)
+    reg.save(tmp_path / 'runs' / 'printer_tag' / 'registration.json')
+    world.blank = True
+    assert run_tag_printer(monkeypatch, tmp_path, world, ['locate']) == 1
+    assert 'no tag seen' in capsys.readouterr().err
+
+
+@needs_runtime
+def test_register_refuses_to_guess_the_tag_size(monkeypatch, tmp_path):
+    world = TagWorld(printer_tag.pose_matrix(0.9, -0.2, 0.0, math.pi))
+    with pytest.raises(SystemExit, match='--tag-size'):
+        run_tag_printer(monkeypatch, tmp_path, world, ['register'])
+    assert not (tmp_path / 'runs' / 'printer_tag' / 'registration.json').exists()

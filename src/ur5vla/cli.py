@@ -2956,6 +2956,9 @@ def cmd_tag_printer(args) -> int:
         return 2
     reg = None
     if registering:
+        if args.tag_size is None:
+            raise SystemExit("tag-printer register needs --tag-size: the tag's BLACK square edge in metres, "
+                             'measured (a wrong size scales every pose it gives)')
         if 'runtime' not in (cfg.policy or {}):
             raise SystemExit("tag-printer register needs the door policy file for the printer's "
                              'table height: -p configs/policy/door_rl.yaml')
@@ -3266,9 +3269,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--handeye', default=HANDEYE_PATH, metavar='FILE')
     p.add_argument('--tag-ids', metavar='IDS', help='register only these 36h11 ids, comma separated '
                    '(default: every tag seen)')
-    p.add_argument('--tag-size', type=float, default=TAG_SIZE_M, metavar='M',
-                   help=f'register: the BLACK SQUARE edge in metres (default {TAG_SIZE_M}); locate uses the '
-                        f'registered size')
+    p.add_argument('--tag-size', type=float, metavar='M',
+                   help='register: the BLACK SQUARE edge in metres, measured (required: a wrong size scales '
+                        'every pose); locate uses the registered size')
     p.add_argument('--frames', type=int, default=15, help='frames per view (default 15)')
     p.add_argument('--views', type=int, default=1, metavar='N',
                    help='N arm poses you freedrive to (default 1: where the arm is now). 2-3 average out '
