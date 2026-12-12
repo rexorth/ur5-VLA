@@ -546,6 +546,23 @@ def _ask_outcome(assume_yes: bool, interventions: bool = True) -> dict:
     return out
 
 
+@contextlib.contextmanager
+def _finish_after(recorder: EpisodeRecorder, outcome: dict):
+    """Save the episode with `outcome` once the block (the outcome prompt) is over, however it ends.
+    finish() is what writes ticks.npz and each camera's index.csv: an episode without it has lost its
+    robot state, and its frames can't be converted. So a Ctrl-C or end of input at the prompt saves it
+    labelled 'unlabelled', then goes on up; a second Ctrl-C can't cut the save short."""
+    try:
+        yield
+    except BaseException:
+        outcome['label'] = 'unlabelled'     # the prompt didn't complete
+        raise
+    finally:
+        with _ignore_sigint('saving the episode'):
+            recorder.finish(outcome)
+        _report_saved(recorder)
+
+
 def _start_viewer(args, cameras: dict[str, CameraSource], title: str):
     """The live camera window, if --view was given (showing the cameras it names, or all); None
     otherwise."""
@@ -1130,10 +1147,9 @@ def _run_episodes(args, cfg: config_mod.RunConfig, prompt: str, run_name: str, r
                   f'latency mean {result.latency_mean_s} p95 {result.latency_p95_s}')
 
             outcome = {'result': dataclasses.asdict(result)}
-            if result.end_reason != 'estop':
-                outcome.update(_ask_outcome(args.yes))
-            recorder.finish(outcome)
-            _report_saved(recorder)
+            with _finish_after(recorder, outcome):
+                if result.end_reason != 'estop':
+                    outcome.update(_ask_outcome(args.yes))
             if result.end_reason in ('estop', 'error'):
                 break
             if result.end_reason == 'safety':
@@ -1976,11 +1992,10 @@ def _demos(args, cfg: config_mod.RunConfig, scenarios, rounds: int, scheduled: b
                                              pause_on_stop=True)
             print(f'demo {ep} ended: {result.end_reason} {result.detail or ""} ({result.duration_s:.1f} s)')
             outcome = {'result': dataclasses.asdict(result)}
-            if result.end_reason in ('operator', 'timeout'):
-                print('label it: [s]uccess = a good demo to train on')
-                outcome.update(_ask_outcome(args.yes, interventions=False))
-            recorder.finish(outcome)
-            _report_saved(recorder)
+            with _finish_after(recorder, outcome):
+                if result.end_reason in ('operator', 'timeout'):
+                    print('label it: [s]uccess = a good demo to train on')
+                    outcome.update(_ask_outcome(args.yes, interventions=False))
             if result.end_reason == 'safety':
                 _wait_until_ready(cfg, arm)     # then on to the next demo
             elif result.end_reason not in ('operator', 'timeout'):
