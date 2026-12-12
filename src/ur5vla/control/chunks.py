@@ -22,11 +22,17 @@ import numpy as np
 
 from ..types import ActionChunk
 
+# A step due less than this many ticks before the merge is on time, not skipped. The door policy
+# stamps t_start as inference ends, so its step 0 is due microseconds before the merge (11 us median,
+# 42 us max in a dry run). A quarter tick (2 ms on the CB3) is 4x the 0.5 ms GIL hand-off (loop.py)
+# that can come between them, and a step a full tick late still counts.
+ON_TIME_TICKS = 0.25
+
 
 @dataclass
 class MergeResult:
     refused: Literal['late', 'reset'] | None
-    skipped_steps: int              # chunk steps already in the past at merge time
+    skipped_steps: int              # chunk steps due over ON_TIME_TICKS ticks before the merge
     horizon_s: float                # how far ahead the merged trajectory now reaches
 
     @property
@@ -64,7 +70,7 @@ class ChunkBuffer:
     def merge(self, chunk: ActionChunk, now: float, resets_before_obs: int) -> MergeResult:
         H = len(chunk.q_targets)
         tc = chunk.t_start + np.arange(H) * chunk.dt
-        skipped = int(np.count_nonzero(tc < now))
+        skipped = int(np.count_nonzero(tc < now - ON_TIME_TICKS * self.tick_s))
         if tc[-1] <= now:
             return MergeResult('late', skipped, self.remaining_s(now))
 

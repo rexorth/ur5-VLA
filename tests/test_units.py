@@ -60,6 +60,15 @@ def test_merge_trims_steps_already_due():
     np.testing.assert_allclose(buf.sample(0.35)[0][1], 0.035)  # picks up mid-chunk, on time
 
 
+def test_a_step_due_as_the_chunk_lands_is_not_skipped():
+    # The door policy stamps t_start as inference ends, a few microseconds before the merge.
+    buf = ChunkBuffer(TICK, crossfade_steps=0)
+    res = buf.merge(_chunk(np.zeros((4, 6)), dt=0.1, t_start=1.0 - 40e-6), now=1.0, resets_before_obs=buf.resets)
+    assert res.accepted and res.skipped_steps == 0
+    res = buf.merge(_chunk(np.zeros((4, 6)), dt=0.1, t_start=2.0 - TICK), now=2.0, resets_before_obs=buf.resets)
+    assert res.skipped_steps == 1                              # a tick late is skipped
+
+
 def test_merge_rejects_chunk_entirely_in_the_past():
     buf = ChunkBuffer(TICK, crossfade_steps=0)
     res = buf.merge(_chunk(np.zeros((3, 6)), dt=0.1, t_start=0.0), now=1.0, resets_before_obs=buf.resets)
