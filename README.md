@@ -68,6 +68,23 @@ remain physical only.
 snooping included. That is acceptable on the isolated robot LAN and should not be done on a
 routable network. Copying the controller's MIT-MAGIC-COOKIE is the tighter alternative.
 
+**Less clutter.** remmina is set to open a connection with no tab bar and no toolbar, so the
+800x600 pendant is the only thing in the window (`always_show_tab=false` and
+`hide_connection_toolbar=true` in `~/.config/remmina/remmina.pref`). Its host key is **right
+Ctrl**, and from there:
+
+| Keys | Does |
+|---|---|
+| right Ctrl + T | show/hide the connection toolbar (docked left by `toolbar_placement=3`) |
+| right Ctrl + F | fullscreen, which hides the window decorations as well |
+| right Ctrl + S | scale the pendant to the window |
+| right Ctrl + 1 | resize the window to the pendant's own 800x600 |
+| right Ctrl + F4 | disconnect |
+| right Ctrl + right Ctrl | grab or release the keyboard |
+
+remmina rewrites that file when it exits, so edit it with remmina closed, or use its own
+Preferences instead.
+
 For a still image, with no VNC in the way:
 
 ```bash

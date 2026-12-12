@@ -29,3 +29,4 @@ lerobot_ur5_2cam15_exp_s5000.yaml
 
 ur5vla demo --prompt "put the black cube in the brown box" --view --episodes 20 
 
+ur5vla teleop --leader --view 
