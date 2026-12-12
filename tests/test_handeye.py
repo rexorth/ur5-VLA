@@ -341,14 +341,23 @@ class TestARejectedCalibrationIsNotSaved:
     So the one thing `calibrate-handeye` must never do is overwrite a WORKING calibration with a
     rejected one -- which it did, because it saved before checking the residual."""
 
-    def test_the_cli_writes_a_bad_fit_somewhere_else(self):
-        import inspect
+    def test_the_cli_writes_a_bad_fit_somewhere_else(self, tmp_path, monkeypatch):
+        # Runs the command (dry run, the orbit replaced by a loose fit) rather than reading its source:
+        # inspect.getsource reads cli.py from disk, so an edit to it during a test run made this flaky.
+        from pathlib import Path
 
         from ur5vla import cli
-        src = inspect.getsource(cli.cmd_calibrate_handeye)
-        bad, good = src.index('.rejected'), src.index('path = result.save(args.out)')
-        assert bad < good, 'the reject branch must return before the real file is written'
-        assert 'return 1' in src[bad:good], 'it must not fall through to saving the real file'
+        real = tmp_path / 'wrist_handeye.yaml'
+        real.write_text('# the calibration that works\n')
+        loose = he.HandEye(T_TRUE, 'wrist', he.Residuals(n=36, trans_rms_mm=317.6, trans_max_mm=493.1,
+                                                         rot_rms_deg=42.7, reproj_px=0.36))
+        monkeypatch.setattr(cli, '_perception_camera', lambda cfg, cameras, name: (cameras[name], INTR))
+        monkeypatch.setattr(collect, 'calibrate', lambda *a, **k: loose)
+        dry = Path(__file__).parents[1] / 'configs' / 'dry_run.yaml'
+        assert cli.main(['calibrate-handeye', '-c', str(dry), '--dry-run', '-y', '--out', str(real)]) == 1
+        assert real.read_text() == '# the calibration that works\n'
+        rejected = he.HandEye.load(str(real) + '.rejected')
+        assert rejected.residuals.trans_rms_mm == pytest.approx(317.6)
 
     def test_a_loose_result_is_flagged_not_ok(self):
         loose = he.Residuals(n=36, trans_rms_mm=317.6, trans_max_mm=493.1, rot_rms_deg=42.7,
