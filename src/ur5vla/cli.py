@@ -48,7 +48,7 @@ import numpy as np
 
 from . import collect as collect_mod
 from . import config as config_mod
-from . import convert, panels, sessionlog, workspace
+from . import convert, panels, printer_pose, sessionlog, workspace
 from .cameras import CameraSource, build_cameras
 from .control import ControlLoop, SafetyLayer
 from .control.safety import cause, describe
@@ -2175,11 +2175,16 @@ def _collect_episodes(args, cfg: config_mod.RunConfig, run_name: str, run_dir: P
 WORKSPACE_KEYS = {'\n': 'record', 'p': 'record', 'u': 'undo', 'd': 'done', 'q': 'quit'}
 
 
-def _record_points(cfg: config_mod.RunConfig, arm, next_key, live: bool):
+def _record_points(cfg: config_mod.RunConfig, arm, next_key, live: bool, show=None):
     """Freedrive, and a point each time `record` comes from next_key(timeout), until `done`.
-    Returns (joint configurations, the robot's own TCP poses), or None on `quit`."""
+    Returns (joint configurations, the robot's own TCP poses), or None on `quit`. show(q) is what the
+    live and recorded lines say about a pose (default: the TCP point)."""
     check = SafetyLayer(cfg.safety, cfg.robot.period_s)
     offset = np.asarray(cfg.safety.tcp_offset_m, dtype=float)
+    if show is None:
+        def show(q):
+            x, y, z = tool_point(q, offset) * 1000
+            return f'tcp [{x:6.0f} {y:6.0f} {z:6.0f}] mm'
     qs, robot_tcp = [], []
     arm.freedrive(True)
     driving = True
@@ -2194,8 +2199,7 @@ def _record_points(cfg: config_mod.RunConfig, arm, next_key, live: bool):
             elif stopped is not None:
                 driving = False
             if live:
-                x, y, z = tool_point(state.q, offset) * 1000
-                what = describe(stopped) if stopped else f'tcp [{x:6.0f} {y:6.0f} {z:6.0f}] mm'
+                what = describe(stopped) if stopped else show(state.q)
                 print(f'\x1b[K{what}  {len(qs)} point(s)\r', end='', flush=True)
             action = WORKSPACE_KEYS.get(next_key(0.1))
             if action == 'record':
@@ -2204,8 +2208,7 @@ def _record_points(cfg: config_mod.RunConfig, arm, next_key, live: bool):
                     continue
                 qs.append(state.q.copy())
                 robot_tcp.append(state.tcp_pose.copy())
-                x, y, z = tool_point(state.q, offset) * 1000
-                print(f'\x1b[Kpoint {len(qs)}: tcp [{x:.0f} {y:.0f} {z:.0f}] mm', flush=True)
+                print(f'\x1b[Kpoint {len(qs)}: {show(state.q)}', flush=True)
             elif action == 'undo' and qs:
                 qs.pop()
                 robot_tcp.pop()
@@ -2279,6 +2282,146 @@ def cmd_workspace(args) -> int:
     path = workspace.save_points(Path(cfg.logging.root) / 'workspace', *recorded, cfg.safety.tcp_offset_m)
     print(f'saved the points to {path}')
     return _show_box(args, cfg, recorded[0])
+
+
+LOCATE_INTRO = f"""Locate the printer by touch: six touches with the closed gripper, and the tool fits the
+printer's x, y and yaw.
+  - Shut the door, and close the gripper fully.
+  - Keep the wrist camera on top: roll within {printer_pose.MAX_TILT_DEG:.0f} deg of 0 on the live line.
+  - For the door corners and the handle's front, point the fingertips down at the door, about
+    30 deg below level (pitch -30), square to the door, and touch with the fingertips' top edge:
+    the edge of their end on the camera side.
+  - For the handle's top end, hold the tool level (pitch 0).
+  - "Hinge side" is the left, looking at the door.
+keys: [Enter] record a touch  [u] undo  [d] done with this point  [q] quit without saving"""
+
+
+def _angles_line(q) -> str:
+    pitch, roll, _ = printer_pose.tool_angles(q)
+    return f'pitch {pitch:+5.1f}  roll {roll:+6.1f} deg'
+
+
+def _record_touches(cfg: config_mod.RunConfig, arm, next_key, touches, live: bool):
+    taken: list[tuple[str, np.ndarray]] = []
+    for i, touch in enumerate(touches):
+        print(f'\nPoint {i + 1} of {len(touches)}: {touch.target}.\n  Put {touch.how}.', flush=True)
+        mine: list[tuple[str, np.ndarray]] = []
+        while not mine:
+            recorded = _record_points(cfg, arm, next_key, live, _angles_line)
+            if recorded is None:
+                return None
+            mine = [(touch.label, q) for q in recorded[0]]
+            if not mine:
+                print('no touch recorded here: touch it and press Enter')
+        taken += mine
+    return taken
+
+
+def _locate_report(cfg, rt, touches, touches_q, tip_m: float, tip_source: str,
+                   result: printer_pose.PrinterFit) -> None:
+    print(f'fingertip end {tip_m * 1000:.1f} mm past the flange ({tip_source})')
+    print('per point: distance from the fitted model, and the tool angles of each touch '
+          '(turn: from pointing straight at the door)')
+    for t in touches:
+        for n, (label, q) in enumerate((label, q) for label, q in touches_q if label == t.label):
+            pitch, roll, heading = printer_pose.tool_angles(q)
+            print((f'  {t.label:20s} {result.residual_mm[t.label]:6.1f} mm' if n == 0 else ' ' * 32)
+                  + f'   pitch {pitch:+5.1f}  roll {roll:+6.1f}'
+                  + (f'  turn {result.turn_deg(heading):+5.1f}' if 'x' in t.axes else '') + ' deg')
+    nominal = rt.NOMINAL_ORIGIN
+    print(f'table z {result.z * 1000:.1f} mm in base; the model has {nominal[2] * 1000:.1f} mm '
+          f'({(result.z - nominal[2]) * 1000:+.1f} mm)')
+    off = result.handle_offset_printer_mm
+    print(f'handle against the model, printer frame: x {off[0]:+.1f}  y {off[1]:+.1f} (front)  '
+          f'z {off[2]:+.1f} mm (top)')
+    ax, ay = result.origin_xy_from_handle
+    if math.hypot(ax - result.x, ay - result.y) > 0.005:
+        print('the handle is off the door fit; to put the handle where it was touched instead:\n'
+              + printer_pose.printer_line(ax, ay, result.yaw_deg))
+    worst = max(result.residual_mm[k] for k in printer_pose.DOOR_LABELS)
+    if worst > printer_pose.MAX_DOOR_RESIDUAL_MM:
+        print(f'\nCHECK THE TOUCHES: a door corner is {worst:.0f} mm from where the others put it '
+              f'(over {printer_pose.MAX_DOOR_RESIDUAL_MM:.0f} mm). A corner touched out of order, or a touch '
+              f'that slipped, does this. Redo it before using the pose below.')
+    facing = abs((result.yaw - rt.NOMINAL_YAW + math.pi) % (2 * math.pi) - math.pi)
+    if facing > math.pi / 2:
+        print(f'\nCHECK THE TOUCHES: this pose turns the printer {math.degrees(facing):.0f} deg from the '
+              f'training nominal, so it faces away from the robot. The hinge-side and handle-side corners '
+              f'were touched the wrong way round. Redo it before using the pose below.')
+    problems = printer_pose.angle_problems(touches_q, touches, result)
+    if problems:
+        print('\nCHECK THE TOUCHES: these were not held the way the fit assumes, so a different part of the '
+              'fingertips touched than the one it uses. Redo them before using the pose below.\n  '
+              + '\n  '.join(problems))
+    print('\nto use this pose, put it in the policy file:\n'
+          + printer_pose.printer_line(result.x, result.y, result.yaw_deg))
+    now = (cfg.policy or {}).get('printer')
+    if now:
+        dyaw = (result.yaw_deg - now['yaw_deg'] + 180) % 360 - 180
+        print(f'change from the policy file ({printer_pose.printer_line(now["x"], now["y"], now["yaw_deg"])}): '
+              f'x {(result.x - now["x"]) * 1000:+.1f} mm, y {(result.y - now["y"]) * 1000:+.1f} mm, '
+              f'yaw {dyaw:+.2f} deg')
+    dx, dy = result.x - nominal[0], result.y - nominal[1]
+    dyaw = (result.yaw - rt.NOMINAL_YAW + math.pi) % (2 * math.pi) - math.pi
+    inside = abs(dx) <= 0.04 and abs(dy) <= 0.04 and abs(dyaw) <= rt.PLACE_YAW_RANGE
+    print(f'from the training nominal: x {dx * 1000:+.0f} mm, y {dy * 1000:+.0f} mm, yaw '
+          f'{math.degrees(dyaw):+.1f} deg: '
+          + ('inside' if inside else 'OUTSIDE')
+          + f' the range it trained in (+-40 mm, +-{math.degrees(rt.PLACE_YAW_RANGE):.0f} deg)')
+
+
+def cmd_locate_printer(args) -> int:
+    from .policy.door import load_runtime
+    cfg = _load(args)
+    if 'runtime' not in (cfg.policy or {}):
+        raise SystemExit('locate-printer needs the door policy file for its printer model: '
+                         '-p configs/policy/door_rl.yaml')
+    rt = load_runtime(cfg.policy['runtime'])
+    touches = printer_pose.touch_model(rt)
+    if args.record:
+        touches_q, saved = printer_pose.load_record(args.record)
+    else:
+        if not sys.stdin.isatty():
+            print('locate-printer needs a terminal: the keys record the touches', file=sys.stderr)
+            return 2
+        arm = make_arm(cfg.robot)
+        try:
+            _connect_arm(cfg, arm)
+            print(LOCATE_INTRO)
+            if not _confirm('Start freedrive? The arm goes limp, so hold it. Its payload must be right on '
+                            'the pendant, or it sags or drifts.', args.yes):
+                return 0
+            keys: queue.Queue[str] = queue.Queue()
+
+            def next_key(timeout: float) -> str | None:
+                try:
+                    return keys.get(timeout=timeout)
+                except queue.Empty:
+                    return None
+
+            with KeyListener({k: (lambda k=k: keys.put(k)) for k in WORKSPACE_KEYS}):
+                touches_q = _record_touches(cfg, arm, next_key, touches, sys.stdout.isatty())
+            print('\x1b[K', end='')
+        finally:
+            arm.close()
+        if touches_q is None:
+            print('nothing saved')
+            return 0
+        saved = None
+    if args.tip_m is not None:
+        tip_m, source = args.tip_m, 'given with --tip-m'
+    elif saved is not None:
+        tip_m, source = saved['length_m'], saved['source']
+    else:
+        tip_m, source = printer_pose.TIP_M, 'CAD 255 mm + 7 mm soft grip'
+    result = printer_pose.locate(touches_q, touches, tip_m)
+    _locate_report(cfg, rt, touches, touches_q, tip_m, source, result)
+    if not args.record:
+        path = printer_pose.save_record(Path(cfg.logging.root) / 'printer_pose', touches_q,
+                                        {'length_m': tip_m, 'source': source}, touches, result)
+        print(f'\nsaved the touches to {path}; recompute with: ur5vla locate-printer -c {args.config} '
+              f'-p {args.policy} --record {path}')
+    return 0
 
 
 def cmd_to_lerobot(args) -> int:
@@ -2461,6 +2604,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write the box into the cell file's safety: block instead of printing it")
     p.add_argument('--points', metavar='FILE',
                    help='no robot: recompute the box from a saved points file, at the current tcp_offset_m')
+    p.add_argument('-y', '--yes', action='store_true', help='start freedrive without asking')
+    p = add('locate-printer', cmd_locate_printer, policy=True, dry=True)
+    p.add_argument('--record', metavar='FILE',
+                   help='no robot: recompute the pose from a saved record')
+    p.add_argument('--tip-m', type=float, metavar='L',
+                   help='the closed fingertips\' end, in metres past the flange (default: a saved record\'s '
+                        f'value, else {printer_pose.TIP_M}: CAD 255 mm + 7 mm soft grip)')
     p.add_argument('-y', '--yes', action='store_true', help='start freedrive without asking')
     # ---- engineered data collection ----
     p = add('calibrate-handeye', cmd_calibrate_handeye, dry=True, view=True)

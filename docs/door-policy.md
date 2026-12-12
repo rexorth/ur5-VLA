@@ -166,6 +166,81 @@ Measure the frame once per session, before any real run. The policy trained with
 within 4 cm and 6 deg of nominal, but it was always told where the printer was. A wrong `printer:` is
 therefore a wrong input, even when the real printer is inside that range. `connect` warns beyond 6 deg.
 
+### Measure it by touch
+
+`ur5vla locate-printer` records six touches in freedrive and fits the frame to the printer model in the
+policy's runtime file. Every touch uses the closed fingertips with the wrist camera on top.
+
+1. Shut the door.
+2. Close the gripper fully: `.venv-lerobot/bin/ur5vla gripper -c configs/door.yaml --close`.
+3. Start the tool:
+
+	```
+	.venv-lerobot/bin/ur5vla locate-printer -c configs/door.yaml -p configs/policy/door_rl.yaml
+	```
+
+4. Answer yes to start freedrive, and hold the arm. It goes limp.
+5. For each point the tool names, put the fingertips where it says and press **Enter**. Press **d** to
+   go to the next point.
+6. Read the report. If it shows `CHECK THE TOUCHES`, redo the points it names.
+7. Copy the `printer:` line it prints into `configs/policy/door_rl.yaml`. The tool never writes a config file.
+
+The six points, in the order the tool asks for them:
+
+| Label | Point | Tool | Touch with |
+|---|---|---|---|
+| `door_top_hinge` | Top corner of the door glass, hinge side (left, looking at the door) | Pointed down at the door | Fingertips' top edge, slid up to the glass's top edge |
+| `door_top_handle` | Top corner of the door glass, handle side | Pointed down at the door | Fingertips' top edge, slid up to the glass's top edge |
+| `door_bottom_handle` | Bottom corner of the door glass, handle side | Pointed down at the door | Fingertips' top edge, slid down to the glass's bottom edge |
+| `door_bottom_hinge` | Bottom corner of the door glass, hinge side | Pointed down at the door | Fingertips' top edge, slid down to the glass's bottom edge |
+| `handle_front` | Front of the cyan handle, halfway up | Pointed down at the door | Fingertips' top edge |
+| `handle_top` | Top end of the cyan handle | Level | Underside of the fingertips |
+
+At a door corner, put the middle of the top edge on the glass's side edge.
+
+The fingertips' top edge is the edge of their end on the camera side. "Pointed down at the door" means
+pitch -10 to -60 deg, about -30 deg, and square to the door. The live line shows the pitch and the roll. Keep
+the roll within 5 deg of 0, so the camera stays on top.
+
+The tool computes each touch from the joint angles and two dimensions of the closed fingertips:
+
+- `printer_pose.TIP_M`, 262 mm from the flange to the end: 255 mm from the CAD model plus 7 mm of soft grip.
+- `printer_pose.GRIP_HALF_M`, half of the 27.5 mm from the top face to the bottom face. The fingers close
+  along flange x and the camera is on flange -y, so the top face is at flange y = -13.75 mm.
+
+When the fingertips point down at the door, their top edge reaches the glass first, at any pitch. The
+pitch therefore does not have to be exact. Only the roll and the turn from square do. The bottom corners
+cannot be touched with a level tool. The glass ends 33 mm above the table, and a level tool there puts the
+F/T sensor's mount 2.4 mm from the table. This was checked in the CAD model,
+`../ur5-workspace/scene_real.xml`. Pointed 30 deg down, the lowest point is the fingertips, 20 mm above the
+table.
+
+The fit uses the four door corners only. The report gives each point's distance from the fitted model,
+and each touch's pitch, roll, and turn from square. It shows `CHECK THE TOUCHES` in three cases:
+
+- A door corner is more than 10 mm from where the other corners put it. A corner touched out of order gives this.
+- The fit turns the printer to face away from the robot. Touching the hinge-side and handle-side corners
+  the wrong way round gives this, with no residual at all.
+- A touch's pitch is outside its range, or its roll or turn is more than 5 deg. A different part of the
+  fingertips then touched than the one the fit uses.
+
+The handle touches pin only part of the handle's position. The front touch gives the handle's x and y,
+and the top touch gives its z. The handle's bottom end stands on a 10 mm foot in the model and cannot be
+touched. The report gives the handle's offset from the model handle in the printer frame. The policy
+reads the shut handle's position from `printer:`. So when the handle is more than 5 mm off, the report
+also prints the `printer:` line that puts the model handle on the touched handle, at the fitted yaw.
+
+A wrong `TIP_M` moves the fitted printer along the tool's direction, by the same amount. To use a
+different length, give it with `--tip-m L`.
+
+Every session saves its touches, with the joint angles of each, to
+`<logging.root>/printer_pose/<time>.json`. To recompute a saved session without the robot, for example
+after a change to the printer model, run:
+
+```
+.venv-lerobot/bin/ur5vla locate-printer -c configs/door.yaml -p configs/policy/door_rl.yaml --record FILE
+```
+
 ## Logs
 
 Each episode directory holds the usual `ticks.npz`, `chunks.jsonl`, `events.jsonl` and `meta.json`.
