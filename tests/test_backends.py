@@ -64,7 +64,7 @@ def test_openpi_backend_against_fake_server():
     assert req['prompt'] == 'pick up the cube'
     np.testing.assert_allclose(chunk.q_targets, Q + 0.01 * np.arange(10)[:, None])   # delta -> absolute
     np.testing.assert_allclose(chunk.gripper, 0.5)
-    assert chunk.dt == pytest.approx(0.1) and chunk.t_obs == obs.t
+    assert chunk.dt == pytest.approx(0.1) and chunk.t_start == obs.t
     assert chunk.info['server_timing'] == {'infer_ms': 3.0}
 
 
@@ -233,4 +233,4 @@ def test_lerobot_backend_against_fake_server():
 
     np.testing.assert_allclose(chunk.q_targets[:, 0], 0.1 * np.arange(5), atol=1e-6)
     np.testing.assert_allclose(chunk.gripper, np.clip(0.1 * np.arange(5), 0, 1), atol=1e-6)
-    assert chunk.dt == pytest.approx(1 / 30) and chunk.t_obs == obs.t
+    assert chunk.dt == pytest.approx(1 / 30) and chunk.t_start == obs.t

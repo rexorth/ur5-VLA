@@ -5,6 +5,9 @@
   check_command: would this target break one of our limits? NaN, joint range, joint speed (the
                  per-tick step), TCP speed, the workspace box, and how far it runs ahead of the arm.
   check_path:    before a moveJ: would the TCP leave the workspace box on the way?
+  guards:        checks a policy backend adds for its task (PolicyBackend.guards(), e.g. the door
+                 policy's clearance from the printer), run on the measured joints in check_state
+                 and on every target in check_command, so they hold whatever the backend commands.
 
 A violation is never clipped into a smaller move, and a refused target is never sent. What the
 caller then does differs: a policy run stops and ends the episode; teleop refuses the step, or for
@@ -25,6 +28,7 @@ payload, but an offset remains that varies with the pose, and it swings with fas
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,21 +42,43 @@ from ..robot.kinematics import tool_point
 ROBOT_DATA_TIMEOUT_S = 0.1
 PATH_STEP_RAD = np.deg2rad(1.0)     # check_path: a point every 1 deg of the farthest-moving joint
 JOINT_NAMES = ('base', 'shoulder', 'elbow', 'wrist 1', 'wrist 2', 'wrist 3')
+SAT_FRAC = 0.9                      # an F/T torque axis >= this fraction of its rated range: saturated
 
 
 @dataclass
 class Violation:
-    # estop | gripper | ft_sensor | robot_stopped | robot_link | robot_data | force | torque  (state)
+    # estop | gripper | ft_sensor | robot_stopped | robot_link | robot_data | force | torque |
+    #   torque_estimate | contact_force | contact_torque                                     (state)
     # invalid_target | joint_limit | step | tcp_speed | workspace | tracking           (command)
     # path                                                                             (moveJ)
+    # whatever a guard returns, e.g. clearance                                (state and command)
     reason: str
     detail: dict[str, Any] = field(default_factory=dict)
 
 
+def non_finite_target(q: np.ndarray, gripper: float | None = None) -> Violation | None:
+    """invalid_target when the joint target q, or the gripper target sent with it, is NaN or inf."""
+    if not np.all(np.isfinite(q)):
+        return Violation('invalid_target', {'q': q.tolist()})
+    if gripper is not None and not np.isfinite(gripper):
+        return Violation('invalid_target', {'q': q.tolist(), 'gripper': float(gripper)})
+    return None
+
+
+# A guard: joints (6,) rad -> a Violation if the arm at those joints breaks the guard's rule, else None.
+# Called every tick from the execution thread, twice: keep it to well under a millisecond.
+Guard = Callable[[np.ndarray], 'Violation | None']
+
+
 class SafetyLayer:
-    def __init__(self, cfg: SafetyConfig, period_s: float):
+    def __init__(self, cfg: SafetyConfig, period_s: float, tool=None, guards: list[Guard] | None = None):
+        """`tool`: a robot.ft_sensor.ToolWeight (ToolWeight.from_config), which the contact limits
+        (safety.contact_limit_n / _nm) are checked with; config.parse refuses those limits without
+        the sensor and the model, so every caller that checks forces (the loop, teleop) passes it."""
         self.cfg = cfg
         self.period_s = period_s
+        self.tool = tool
+        self.guards: list[Guard] = list(guards or [])
         self.q_min = np.deg2rad(cfg.joint_min_deg)
         self.q_max = np.deg2rad(cfg.joint_max_deg)
         self.box_min = np.asarray(cfg.workspace_min_m, dtype=float)
@@ -104,9 +130,52 @@ class SafetyLayer:
         f = self.force(state)
         if self.cfg.ft_limit_n is not None and f is not None and f > self.cfg.ft_limit_n:
             return Violation('force', {'force_n': f, 'limit_n': self.cfg.ft_limit_n})
-        t = self.torque(state)
-        if self.cfg.ft_limit_nm is not None and t is not None and t > self.cfg.ft_limit_nm:
-            return Violation('torque', {'torque_nm': t, 'limit_nm': self.cfg.ft_limit_nm})
+        if self.torque_saturated(state) and self.cfg.ft_limit_nm_estimate is not None:
+            # The F/T sensor's torque is saturated, so its reading can't be trusted: bound the CB3
+            # joint-current estimate against the higher fallback cap instead, and keep moving.
+            t = None if state.wrench is None else float(np.linalg.norm(state.wrench[3:]))
+            if t is not None and t > self.cfg.ft_limit_nm_estimate:
+                return Violation('torque_estimate', {'torque_nm': t, 'limit_nm': self.cfg.ft_limit_nm_estimate})
+        else:
+            t = self.torque(state)
+            if self.cfg.ft_limit_nm is not None and t is not None and t > self.cfg.ft_limit_nm:
+                return Violation('torque', {'torque_nm': t, 'limit_nm': self.cfg.ft_limit_nm})
+        v = self.check_contact(state)
+        if v is not None:
+            return v
+        return self.check_guards(state.q)
+
+    def contact_extremes(self, state: RobotState) -> np.ndarray | None:
+        """(6,) per axis, the largest |contact component| in this tick's readings: the F/T sensor's
+        binned extremes (or its mean, without them) less the tool's weight. None if unknown."""
+        if self.tool is None or state.ft is None:
+            return None
+        lo = state.ft if state.ft_min is None else state.ft_min
+        hi = state.ft if state.ft_max is None else state.ft_max
+        return self.tool.contact_extremes(state.q, lo, hi)
+
+    def check_contact(self, state: RobotState) -> Violation | None:
+        c = self.cfg
+        if c.contact_limit_n is None and c.contact_limit_nm is None:
+            return None
+        ext = self.contact_extremes(state)
+        if ext is None:
+            return None
+        if c.contact_limit_n is not None and ext[:3].max() > c.contact_limit_n:
+            i = int(np.argmax(ext[:3]))
+            return Violation('contact_force', {'axis': 'xyz'[i], 'force_n': float(ext[i]),
+                                               'limit_n': c.contact_limit_n})
+        if c.contact_limit_nm is not None and ext[3:].max() > c.contact_limit_nm:
+            i = int(np.argmax(ext[3:]))
+            return Violation('contact_torque', {'axis': 'xyz'[i], 'torque_nm': float(ext[3 + i]),
+                                                'limit_nm': c.contact_limit_nm})
+        return None
+
+    def check_guards(self, q: np.ndarray) -> Violation | None:
+        for guard in self.guards:
+            v = guard(q)
+            if v is not None:
+                return v
         return None
 
     def force(self, state: RobotState) -> float | None:
@@ -118,6 +187,9 @@ class SafetyLayer:
         """|T|, what ft_limit_nm is checked against. None if unknown."""
         w = state.contact_wrench
         return None if w is None else float(np.linalg.norm(w[3:]))
+
+    def torque_saturated(self, state: RobotState) -> bool:
+        return torque_saturated(state)
 
     def check_path(self, q_from: np.ndarray, q_to: np.ndarray) -> Violation | None:
         """Would a moveJ from q_from to q_to take the TCP out of the workspace box on the way?
@@ -137,12 +209,13 @@ class SafetyLayer:
         return None
 
     def check_command(self, q: np.ndarray, q_prev: np.ndarray,
-                      q_actual: np.ndarray | None = None) -> Violation | None:
+                      q_actual: np.ndarray | None = None, *, gripper: float | None = None) -> Violation | None:
         """q: the target; q_prev: the target sent last tick (or the measured q when nothing was);
-        q_actual: where the arm is, for the tracking check (None skips it)."""
+        q_actual: where the arm is, for the tracking check (None skips it); gripper: the gripper
+        target sent with q, refused like q when not finite (None skips it)."""
         q = np.asarray(q, dtype=float)
-        if not np.all(np.isfinite(q)):
-            return Violation('invalid_target', {'q': q.tolist()})
+        if (v := non_finite_target(q, gripper)) is not None:
+            return v
         out = (q < self.q_min) | (q > self.q_max)
         if out.any():
             j = int(np.argmax(out))
@@ -172,7 +245,16 @@ class SafetyLayer:
             if lag[j] > self.max_track:
                 return Violation('tracking', {'joint': j, 'error_deg': float(np.rad2deg(lag[j])),
                                               'limit_deg': self.cfg.max_tracking_error_deg})
-        return None
+        return self.check_guards(q)
+
+
+def torque_saturated(state: RobotState) -> bool:
+    """Whether an F/T sensor torque axis is at (within SAT_FRAC of) its rated range, so its torque
+    reading can't be trusted. False without a reading or a known range. Shared by the safety torque
+    check and the admittance controller so both fall back to the CB3 estimate together."""
+    if state.ft is None or state.ft_range is None:
+        return False
+    return bool(np.any(np.abs(np.asarray(state.ft)[3:]) >= SAT_FRAC * np.abs(np.asarray(state.ft_range)[3:])))
 
 
 ROBOT_STOP_HELP = {
@@ -226,6 +308,18 @@ def describe(v: Violation) -> str:
                           f"(safety.ft_limit_n)."),
         'torque': lambda: (f"Torque {d['torque_nm']:.2f} N·m, over the {d['limit_nm']:.2f} N·m limit "
                            f"(safety.ft_limit_nm)."),
+        'torque_estimate': lambda: (f"Torque {d['torque_nm']:.2f} N·m (the CB3 estimate; the F/T "
+                                    f"sensor's torque is saturated), over the {d['limit_nm']:.2f} N·m "
+                                    f"fallback limit (safety.ft_limit_nm_estimate)."),
+        'contact_force': lambda: (f"Contact force {d['force_n']:.0f} N along {d['axis']} (the F/T reading less "
+                                  f"the tool's weight), over the {d['limit_n']:.0f} N limit "
+                                  f"(safety.contact_limit_n)."),
+        'contact_torque': lambda: (f"Contact torque {d['torque_nm']:.2f} N·m about {d['axis']} (the F/T reading "
+                                   f"less the tool's weight), over the {d['limit_nm']:.2f} N·m limit "
+                                   f"(safety.contact_limit_nm)."),
+        'clearance': lambda: (f"The {d.get('point', 'arm')} would come {d['clearance_m'] * 1000:.0f} mm from "
+                              f"the {d.get('obstacle', 'obstacle')}, inside the {d['limit_m'] * 1000:.0f} mm "
+                              f"clearance ({d.get('source', 'the policy backend')})."),
         'invalid_target': lambda: 'The target is not a number (NaN or inf): not sent.',
         'joint_limit': lambda: (f"{_joint(d).capitalize()} would pass its limit: {d['q_deg']:.1f} deg, "
                                 f"limit {d['limit_deg']:.1f} (safety.joint_min_deg / joint_max_deg)."),

@@ -1,0 +1,29 @@
+# The `base` camera's pose in the robot base frame (OpenCV optical axes).
+# AN ESTIMATE, NOT A CALIBRATION.
+camera: base
+calibrated: false
+solved_at: '2026-11-12'
+note: 'The sim overlay camera (configs/sections/sim.yaml: sim.camera + sim.fovy 50,
+  scene_real.xml, sim.base rpy 0 0 90), set BY EYE with scripts/sim_camera_align.py
+  (last 2026-11-12), expressed in the robot base frame. Rendered as a pinhole with
+  fx = fy = 514.68, cx 320, cy 240 (the OAK reports cx 308.67) and no distortion.
+  Against ep 8 of 2026-11-06 it puts the shut handle ~38 px (~4 deg) from a cyan blob
+  that is probably the handle. Good for visibility; NOT for fusing detections: run
+  an eye-to-hand calibration.'
+T_base_cam:
+- - 0.323917389
+  - -0.579862416
+  - 0.747554064
+  - -0.51952045
+- - -0.946085334
+  - -0.19853127
+  - 0.255944967
+  - -0.576322526
+- - -1.5e-08
+  - -0.790154994
+  - -0.612907052
+  - 1.068231225
+- - 0.0
+  - 0.0
+  - 0.0
+  - 1.0

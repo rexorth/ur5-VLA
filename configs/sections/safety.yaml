@@ -1,0 +1,50 @@
+# Our limits act first and gently (a refused target is never sent); the pendant's safety
+# configuration is the backstop. Keep each of these inside its pendant counterpart:
+# docs/procedures.md#25-safety-limits-the-pendant-and-cellyaml-together
+safety:
+  max_step_rad: 0.02          # TEMP DRY-RUN DIAGNOSTIC (normal value 0.02 = 143 deg/s). 0.35/8ms = ~2500 deg/s.
+                              # !!! RESTORE TO 0.02 BEFORE RUNNING ON THE REAL ARM — this allows violent jerks. !!!
+  max_tcp_speed_m_s: 0.75      # at tcp_offset_m; null = off
+  max_tracking_error_deg: 15  # TEMP DRY-RUN DIAGNOSTIC (normal value 15). RESTORE TO 15 BEFORE THE REAL ARM.
+  # On |F| and |T|, tared per episode: the F/T sensor when ft_sensor is set, else the CB3's
+  # joint-current ESTIMATE (noisy: hence 90 N). With the sensor, tighten to ~30-40 N. With
+  # robot.compliance on, these stay as the HARD backstop (the spring keeps normal contact below
+  # them); set them above the compliant working force.
+  ft_limit_n: 100
+  ft_limit_nm: 5           # N·m; set once the sensor is mounted (the estimate's torque is poor)
+  # Torque fallback: when the Axia's torque saturates (reads at its rated range, ~5 N·m on the
+  # SI-150-8 -- e.g. pulling a stuck part), its torque reading is unreliable. With this set, the
+  # torque limit switches to the CB3 joint-current ESTIMATE against this higher cap, so the move
+  # continues past the sensor's range while still guarded (the UR protective stop stays the hard
+  # backstop). null = off (saturation just trips ft_limit_nm on the clipped reading). Force is
+  # unaffected. The estimate's torque is poor, so leave margin.
+  #ft_limit_nm_estimate: 15
+  # Watchdog: hold if the next chunk is overdue. After each chunk the next is expected
+  # ~(1 - refill_fraction) * chunk duration later (or after one latency, if the server is slower
+  # than that); the watchdog allows watchdog_factor times that.
+  watchdog_factor: 1.5
+  # Optional hard cap on the watchdog window, s: the longest the arm may keep moving without a
+  # fresh chunk. null = no cap (then the bound is watchdog_factor x the expected gap).
+  watchdog_max_s: null
+  max_frame_age_s: 0.1
+  # SET PER TASK before running on the arm. These defaults are the UR5's own range and a loose box.
+  joint_min_deg: [-360, -360, -360, -360, -360, -360]
+  joint_max_deg: [360, 360, 360, 360, 360, 360]
+  workspace_min_m: [-0.9, -0.9, -0.05]   # UR base frame, as the pendant shows it
+  workspace_max_m: [1.5, 0.9, 1.0]
+  # Flange -> fingertip. MEASURED on the arm 2026-11-12, not added up from datasheets: the arm was
+  # hand-guided until the OPEN fingertips just touched the table (1.9 N on the Axia) at joints
+  # [-9.23, -108.84, -99.99, -61.21, 90, -9.23], putting the flange at z = 219.88 mm, against a
+  # table the wrist camera measures at -14.0 mm (3300-point plane fit, 1.6 mm RMS). The CAD model
+  # in ../ur5-workspace/scene_real.xml puts its nominal pinch point at 237.35 mm, 3.5 mm away.
+  #
+  # This was 0.2147 (72.4 mm of sensor and couplers + a datasheet 142.3 mm for the gripper), which
+  # is 19.2 mm SHORT, and nothing caught it: the pendant TCP had been set to the same wrong value,
+  # so the two layers agreed with each other and the cross-check stayed quiet. Every scripted grasp
+  # would have driven the fingers ~19 mm into the table. KEEP THE PENDANT TCP EQUAL TO THIS.
+  #
+  # Measured at the gripper OPEN, which is the state all the Cartesian motion happens in. The
+  # 2F-85's pads swing on a four-bar, so the pinch point moves AWAY from the flange as it closes --
+  # 243.5 mm at gripper 0.37. That is why a grasp needs clearance under the pads before it closes
+  # (grasp.grasp_offset_m), or they scuff the table on the way shut.
+  tcp_offset_m: [0, 0, 0.2339]

@@ -27,14 +27,29 @@ name the environment only where it matters.
 
 ### Config files
 
-- **Cell file** (`-c configs/cell.yaml`): robot, cameras, control, safety, teleop, gripper, F/T
-  sensor and logging.
+- **Cell config** (`-c`): robot, cameras, control, safety, teleop, gripper, F/T sensor and logging.
+  It is **split one file per section** under `configs/sections/`, pulled together by a **master**
+  that lists them under `include:`. `configs/default.yaml` is the master used **when no `-c` is
+  given**, so most commands need none:
+
+  ```
+  ur5vla teleop --leader
+  ur5vla run -p configs/policy/openpi.yaml --prompt "..."
+  ```
+
+  To swap a section, edit the master's `include` list (or a section file in place); to swap the
+  whole config for one run, pass `-c <other master>.yaml`. `include` takes a path or a list, relative
+  to the file that names it; includes merge in order (nested keys deep-merged, later wins), and a
+  master's own inline keys override its includes. A flat single-file config (no `include:`) still
+  works. `configs/cell.yaml` is now a thin alias for `configs/default.yaml` (kept so older commands
+  that pass `-c configs/cell.yaml` keep working). `ur5vla workspace --write` and
+  `ur5vla leader --calibrate --write` edit the section file the block actually lives in.
 - **Policy file** (`-p configs/policy/<name>.yaml`): used by the policy commands. It replaces the
-  cell file's `policy:` block, so an openpi run and a LeRobot run can't differ in anything else.
+  config's `policy:` block, so an openpi run and a LeRobot run can't differ in anything else.
 - **Teleop file** (`-t configs/teleop/<name>.yaml`): used by `gamepad`, `teleop` and `demo`. It
-  replaces the cell file's `teleop:` block the same way. `configs/teleop/4dof.yaml` is the
+  replaces the config's `teleop:` block the same way. `configs/teleop/4dof.yaml` is the
   top-down mapping for pick-and-place demos ([4.2](#42-ur5vla-teleop)).
-- **`configs/dry_run.yaml`** is a cell file with a simulated arm and synthetic cameras.
+- **`configs/dry_run.yaml`** is a flat config with a simulated arm and synthetic cameras.
 
 ### Global option
 
@@ -123,6 +138,10 @@ hf download lerobot/pi05_base        # 14.5 GB, into ~/.cache/huggingface
   on first use (a few MB, not the PaliGemma weights).
 - **Driver:** PyPI's torch is built for CUDA 13, which needs NVIDIA driver ≥ 580 (this PC has
   580.178.04). On an older driver, add `--torch-backend cu126` to the install.
+- **Patches (re-apply after any `(re)install` of this env):** the server file is edited in place
+  for policy reuse and graceful CUDA shutdown; a reinstall reverts it. Copy the tracked snapshot
+  back — `cp third_party/lerobot_patches/policy_server.py .venv/lib/python3.12/site-packages/lerobot/async_inference/policy_server.py`
+  (details in `third_party/lerobot_patches/README.md`).
 
 **bfloat16 copy for the 12 GB GPU.** The server builds the model from the checkpoint's
 `config.json`, and for `pi05_base` that says float32: 14.5 GB of weights. Make a copy that says
@@ -194,6 +213,7 @@ by that tolerance plus a margin.
 | `max_tcp_speed_m_s` | General limits → TCP speed | Pendant above ours |
 | `ft_limit_n` | General limits → force | Pendant above ours. With the sensor ([3.9](#39-ft-sensor)), checked from its zero at the calibration pose: 30–40 N plus the share of the gripper's weight the wrist can turn onto it. Without it, a joint-current estimate, untared and offset by the pose: keep a wide margin (the cell uses 90 N) |
 | `ft_limit_nm` | none | Torque at the sensor, from its zero at the calibration pose; only meaningful with the F/T sensor. `null` = off |
+| `ft_limit_nm_estimate` | none | Torque fallback. When the Axia's torque axes saturate (reads at their rated range, ~5 N·m on the SI-150-8 — e.g. pulling a stuck part), its torque is unreliable, so the torque limit switches to the CB3 joint-current *estimate* checked against this higher cap, letting the move continue past the sensor's range while still guarded (the UR protective stop stays the hard backstop). Force is unaffected (it doesn't saturate), though a severe torque overload can degrade the force reading, so keep `ft_limit_n` and the pendant limits sensible. `null` = off (saturation just trips `ft_limit_nm` on the clipped reading) |
 | `tcp_offset_m` | TCP Configuration | **Equal**, not nested: both layers must check the same point. Metres, in the flange frame: a fingertip 142.3 mm out along the flange's z is `[0, 0, 0.1423]` |
 | `max_tracking_error_deg` | none | 15°. Lower catches a slowing robot sooner, but servoJ lags by up to a few degrees at speed |
 
@@ -558,6 +578,68 @@ removed, so re-tare (`ur5vla prepare`) every so often, and after the sensor warm
 doesn't; it warns if the sensor hasn't been zeroed since it powered up
 ([architecture.md](architecture.md#ft-sensor)).
 
+### 3.11 Controller I/O
+
+The control box's digital and analog I/O, under the pendant's own names, without the pendant:
+
+```bash
+ur5vla io -c configs/cell.yaml                          # watch: a line prints only when one changes
+ur5vla io -c configs/cell.yaml --once                   # print the state once
+ur5vla io -c configs/cell.yaml --set DO0=1              # drive an output, then exit
+ur5vla io -c configs/cell.yaml --set AO0=2.5V --hold    # drive it and stay, watching, until Ctrl-C
+```
+
+| Option | Meaning |
+|---|---|
+| (none) | Read-only. Prints the first reading, then one line whenever a line changes, until Ctrl-C. A quiet cell prints nothing. |
+| `--once` | Print the state once and exit |
+| `--set NAME=VALUE` | Drive an output: `DO0`-`DO7`, `CO0`-`CO7`, `TO0`-`TO1` (`1/0`, `on/off`, `high/low`) or `AO0`-`AO1` (`2.5V`, or `12mA` where the pendant has that output in current mode). Repeat for several, applied in order. |
+| `--hold` | After `--set`, stay connected and go on watching instead of exiting |
+| `--interval S` | Seconds between reads while watching (default 0.05) |
+| `--dry-run` | Simulated I/O: inputs stay low, outputs hold whatever was set |
+
+The names are the pendant's own: `DI`/`DO` standard, `CI`/`CO` configurable, `TI`/`TO` tool,
+`AI`/`AO` analog. A bad `--set` is refused before anything connects. Without `--set` the write
+interface is never opened at all, so watching cannot write by accident.
+
+Reading uses RTDE's own output fields and writing its input registers, both of which the controller
+handles itself, so **no control script is uploaded and none has to be running**. `io` takes no
+control of the arm: it runs alongside a `run` that already has it, and alongside an External Control
+program on the pendant. It also works with the **arm powered off**, since the control box powers the
+standard and configurable I/O — a quick way to check a sensor's wiring before initialising. The tool
+connector is on the arm, so `TI`/`TO` stay low until the arm is on.
+
+**Analog is asymmetric, and that is the controller's doing rather than ours.** A reading comes back
+in volts (or milliamps, where that output is in current mode) while a command is a *fraction* of the
+span. `io` converts, so you type the domain: `--set AO0=2.5V` goes out as 0.25 and reads back as
+2.5. Nothing in RTDE reports which domain an output is in, so say `mA` explicitly when it is one.
+
+A pulse shorter than `--interval` can pass between two reads unseen; lower it to catch a fast one.
+Whether an output stays raised after `io` exits is the controller's business and not ours — check it
+once on a line you know, and use `--hold` where it must be held for certain.
+
+> `--set` drives whatever is wired to the control box. Know what is on a line before raising it.
+
+### 3.12 `ur5vla move`
+
+Moves the arm to a pose and exits. Use it to park the arm, or to check a pose before you use it as a
+`--start`.
+
+```bash
+ur5vla move -c configs/cell.yaml --pose printer_view [-y] [--dry-run]       # a pose under robot.start_poses
+ur5vla move -c configs/cell.yaml --q 0 -90 90 -90 -90 0 [-y] [--dry-run]    # joint angles, deg, base to wrist 3
+```
+
+The move is the same `moveJ` as the one `prepare` and `--start` make
+([3.10](#310-ur5vla-prepare)). The command refuses a target outside `safety.joint_min_deg` /
+`joint_max_deg`, outside the pendant's own limits, or where the TCP would leave the workspace box on
+the way there. Then it shows the target and the current joints and asks for confirmation (`-y`
+skips this). It moves at `robot.move_speed_deg_s` and prints the joints where the arm stopped. An
+unknown `--pose` name lists the names that exist.
+
+The exit code is 0 only when the arm got there. A refused target, a declined prompt, or a move that
+did not complete returns 1, so `ur5vla move ... && ur5vla run ...` runs nothing after a failed move.
+
 ---
 
 ## 4. Teleoperation and demonstrations
@@ -633,7 +715,7 @@ and the pose. Control names assume the `xpad` numbering ([4.4](#44-teleop-settin
   - **WORKSPACE BOX** and **JOINT LIMITS:** where the TCP and each joint are in their range, and
     how far to the nearer end. **F/T SENSOR RANGE:** the load on each axis of the sensor, the
     gripper's weight included, within its calibration's range (111 / 111 / 493 N and 5 / 5 / 8
-    N·m on SI-150-8). Past an end it faults, which pauses teleop or ends a demo.
+    N·m on SI-150-8). Past an end it faults, which pauses teleop and demos alike.
 
   Each value with a limit has a bar. A line turns yellow near its limit (80 % of it, or within
   10 % of the range from an end) and red at or past it; a detected object shows green.
@@ -688,14 +770,17 @@ ur5vla demo -c configs/cell.yaml --prompt "pick up the black block and place it 
 
 | Option | Meaning |
 |---|---|
-| `--prompt` | Task text stored with every demo; it becomes the dataset task and the training prompt. Required unless `prompt:` is set in the cell file. |
+| `--prompt` | Task text stored with every demo; it becomes the dataset task and the training prompt. Required unless `prompt:` is set in the cell file, or `--scenario`/`--demos` is given. |
+| `--scenario PROMPT` | A demo scenario (its prompt); repeat for a sequence (e.g. a task and its reset) recorded in order and cycled `--rounds` times. See the scheduler below. |
+| `--demos FILE` | A demos YAML (e.g. `configs/demos/cube.yaml`) listing the scenarios; see the scheduler below. |
+| `--rounds N` | Times to cycle the `--scenario`/`--demos` sequence (default: the file's `rounds`, else 1). For a single `--prompt`, `--episodes` still sets the count. |
 | `-t` | A teleop file, as in [4.2](#42-ur5vla-teleop) |
-| `--episodes` | Number of demos (default 1) |
+| `--episodes` | Number of demos for a single `--prompt` (default 1) |
 | `--max-seconds` | Time limit per demo (default `control.max_episode_s`, 120) |
 | `--tag` | Appended to the run directory name |
 | `--start NAME` | Start each demo at `robot.start_poses[NAME]` instead of `robot.start_q_deg` ([3.7](#37-teleop-on-the-arm)) |
 | `--reuse-tare` | Skip the calibration-pose move and tare while the F/T sensor still holds the last tare's zero ([3.10](#310-ur5vla-prepare)) |
-| `--view [CAMERA ...]` | Show the cameras live, in a window that can be resized ([how it works](architecture.md#live-camera-window)). Names after it: show only those; every camera is still recorded |
+| `--view [CAMERA ...]` | Show the cameras live, in a window that can be resized ([how it works](architecture.md#live-camera-window)). Names after it: show only those; every camera is still recorded. With a leader arm it also opens a second window showing the leader's pose on a UR5 in MuJoCo (`sim.scene`), as an alignment reference, exactly as `ur5vla teleop` does |
 | `--dry-run` | Simulated arm |
 | `-y` | No prompts: start demos at once, confirm the calibration-pose and start-pose moves, leave labels `unlabelled` |
 
@@ -718,10 +803,35 @@ ur5vla demo -c configs/cell.yaml --prompt "pick up the black block and place it 
    - `f`: fail;
    - `d`: discard.
 
-A robot stop, the force limit or a gripper fault ends the demo, which is saved without the label
-prompt; `demo` then waits until the robot is ready (the terminal says what to clear on the
-pendant) and goes on to the next demo. The e-stop, an error or a lost
-controller end the session.
+A robot stop, the force/torque limit or a gripper fault **pauses** the demo (as in
+[4.2](#42-ur5vla-teleop)) rather than ending it: recording continues, the arm holds, and the
+terminal says what to clear on the pendant. Back the arm off the obstacle — hold the nudge key to
+creep it toward the leader, or move the leader out — then resume (a fresh deadman press, or `r`) to
+carry on the **same** demo, or press `d` to end it and label it. The e-stop, an error or a lost
+controller still end the session.
+
+**Scheduling a task and its reset (no manual reset).** Give several scenarios and `demo` records
+each as its own demo, in order, cycling the sequence `--rounds` times. Record the **reset as a demo
+too** — e.g. a "put the cube in the box" task and a "take the cube out and put it on the table"
+reset — and the recorded reset returns the scene for the next task, so you never reset by hand:
+
+```bash
+ur5vla demo --leader --demos configs/demos/cube.yaml --rounds 20 --view base wrist
+# or inline, without a file:
+ur5vla demo --leader --rounds 20 \
+    --scenario "put the cube in the box" \
+    --scenario "take the cube out of the box and put it on the table"
+```
+
+A demos file lives under `configs/demos/`: a `scenarios:` list whose items are a prompt string, or
+`{prompt, start, name}` (`start` is a `robot.start_poses` name to move to first; `name` a short
+label), plus an optional top-level `rounds:`. In this scheduled mode the arm **continues from the
+current state between demos** (no re-home, no re-tare — it tares once at the start), which is what
+lets the reset demo hand the scene to the next task; add `start:` to a scenario only if it needs the
+arm re-homed first. Each demo keeps its own `prompt` in `meta.json` (plus its `round` and
+`scenario`), so `to-lerobot` ([5.1](#51-ur5vla-to-lerobot)) builds a multi-task dataset — task and
+reset both become trainable instructions. (A single `--prompt` with `--episodes` works exactly as
+before: it re-homes and re-tares each episode.)
 
 **Tips.**
 - Use the same start pose, scene reset and prompt wording for every demo of a task.
@@ -838,7 +948,7 @@ in `leader.joint_signs` and calibrate again.
 **Drive the arm.**
 
 ```bash
-ur5vla teleop -c configs/cell.yaml --leader [--view] [--dry-run] [--deadman keyboard|pedal|gamepad|button|none]
+ur5vla teleop --leader [--view] [--dry-run] [--deadman keyboard|pedal|gamepad|button|none]
 ur5vla demo   -c configs/cell.yaml --leader --prompt "..." [--episodes 20] ...
 ```
 
@@ -891,6 +1001,40 @@ ur5vla demo   -c configs/cell.yaml --leader --prompt "..." [--episodes 20] ...
   unplugged leader ends the session (`leader_lost`).
 - Demos record the commanded targets as actions, as with the gamepad; `meta.json` says
   `teleop_input: leader`.
+
+**Compliance (spring).** With `robot.compliance.enabled: true` the arm no longer tracks the leader
+rigidly: it behaves like a spring, yielding along the measured F/T force so it **gives on contact**
+instead of tripping the force pause. Off by default (teleop is then exactly as above). It needs the
+F/T sensor (`ft_sensor: axia80`): the yield is driven by the Axia's measured wrench, which streams to
+this PC — UR's own `forceMode` can't see it, so the spring is done in software on the servoJ stream.
+
+- **How it works.** A steady external force `F` settles the command `F / stiffness_n_m` metres off
+  the leader's pose (a first-order admittance with `damping_n_s_m` for a settled, non-oscillating
+  response). Forces under `deadband_n` / `deadband_nm` are ignored (sensor noise, residual gravity),
+  the yield is capped at `max_offset_m` / `max_offset_rad`, and `axes` picks which Cartesian DoF are
+  compliant (`[1,1,1,0,0,0]` = translation only, the default). The yield is mapped to joints through
+  the Jacobian and still passes every usual check (joint, step, TCP speed, workspace, tracking).
+- **Safety.** `safety.ft_limit_n` / `ft_limit_nm` stay the **hard backstop** (the spring keeps normal
+  contact below them, and `max_offset` bounds how far it drives into a wall); set them above the
+  compliant working force. The pendant's protective stop and the sensor's own range fault remain.
+- **Tune it on the hardware.** The defaults are conservative starting points. First check
+  `force_sign`: push the arm and confirm it yields **along** the push, not into it (flip to `-1` if
+  not). Then set `stiffness_n_m` (lower = softer), `damping_n_s_m` (raise if it oscillates),
+  `deadband_n` (above the gravity drift you see as the wrist turns from the tare pose — a
+  gravity-compensation term is a worthwhile future addition), and `max_offset_m`. `--dry-run` shows
+  no yield (the SimArm's F/T reads zero); tune on the real arm. The teleop banner prints
+  `COMPLIANCE on` when it is active.
+- **Training on force.** Record demos with compliance on, convert with `to-lerobot --ft` so the
+  measured wrench joins `observation.state` ([5.1](#51-ur5vla-to-lerobot)), and set
+  `include_ft_state: true` in the policy file ([6.3](#63-policy-files)). The action is still the
+  commanded position, as always.
+- **At policy run time.** `ur5vla run` applies the **same spring** when `robot.compliance.enabled:
+  true`: the policy's predicted joint target becomes the reference and the admittance adds the
+  force-driven yield on top, through the same SafetyLayer — so the arm gives to contact exactly as it
+  did while the demos were recorded, closing the train/deploy gap. The offset keeps reacting even
+  while the arm settles on the last chunk, and relaxes whenever the arm holds or stops. The run
+  banner prints `COMPLIANCE on`; `safety.ft_limit_n` stays the hard backstop. It is the one
+  `robot.compliance.enabled` switch, so demos and runs are compliant (or rigid) together.
 
 **See it in MuJoCo (dry run).** To watch the arm follow the leader with no robot connected — a
 visual check of the calibration, the joint signs and the ranges, and the trigger — run the arm
@@ -960,8 +1104,9 @@ Converts recordings to a LeRobot dataset in format v3.0, for LeRobot training.
 ```bash
 .venv-lerobot/bin/ur5vla to-lerobot runs/<run>_demo [more runs or episodes …] \
     --repo-id <hf-user>/ur5_pick --root $HOME/abhay_ws/datasets/ur5_pick --fps 15 \
+    --gripper-source command|state \
     [--labels success] [--kinds demo] [--camera base --camera wrist] [--no-gripper] [--images] \
-    [--no-trim] [--squeeze-pauses S]
+    [--action-source command|reference|state] [--no-trim] [--squeeze-pauses S]
 ```
 
 | Option | Meaning |
@@ -975,12 +1120,56 @@ Converts recordings to a LeRobot dataset in format v3.0, for LeRobot training.
 | `--camera NAME[=NEW]` | Cameras to include, optionally renamed (default: all, same names). Policy files' `camera_map` must use these names. |
 | `--camera-set SET=CAM,CAM,…` | Instead of `--camera`: one dataset per set, from the same episodes and frames, at `<root>/<SET>` named `<repo-id>_<SET>`. Repeat it for each set; it prints each set's `camera_map`. For comparing camera placements: [7.4](#74-comparing-camera-sets) |
 | `--no-gripper` | State and action are the 6 joints only (default: 7, with the gripper) |
+| `--action-source command\|reference\|state` | What the action's **6 joints** are: `command` (`q_cmd`, the executed servoJ target — **default**), `reference` (`q_ref`, the pre-compliance target — needs demos that recorded `q_ref`), or `state` (the **measured** joints, where the arm actually went). Use `state` when demos were recorded under compliance, so `q_cmd`/`q_ref` carry an F/T spring correction a vision-only policy can't reproduce. Does **not** affect the gripper. |
+| `--gripper-source command\|state` **(required)** | What the action's **gripper** is, chosen independently of `--action-source`, with **no default — you must pass it**, so the gripper's source is never a silent assumption: `command` (`g_cmd`, the trigger command — spans to a full close) or `state` (the **measured** gripper). Use `command` for grasping: the measured gripper saturates against a held object (a large cube caps it well below closed), and the 2F-85 is position-controlled, so a `state` gripper action commands no grip force. Use `state` only to reproduce the pre-fix (coupled) behavior. |
 | `--ft` | Add the F/T sensor's 6 readings to the state as recorded, from its zero at the calibration pose (`ft.fx` … `ft.tz`, N and N·m). The action is unchanged. The policy file then needs `include_ft_state: true`. Fails on episodes recorded without the sensor, or without that zero (before `ur5vla prepare`) |
 | `--images` | Store frames as images instead of AV1 video |
 | `--no-trim` | Keep the idle frames before the first and after the last motion (default: trimmed, keeping 0.3 s of rest at each end) |
 | `--squeeze-pauses S` | Also cut every pause mid-episode down to S seconds (default: pauses kept whole) |
+| `--allow-config-mismatch` | Convert even when the demos were recorded with different data-collection configs (normally an error — see below) |
+
+**What `observation.state` and `action` are sourced from.** The state and the action are sourced
+differently, on purpose:
+
+- **`observation.state`** is **always the measured** value — the joints and gripper the robot
+  actually sensed at that tick (plus the measured F/T wrench with `--ft`). It is what the policy is
+  given at inference, so it must be a real sensor reading, never a command; it is **not configurable**.
+- **The action's 6 joints** come from `--action-source` — `command` (`q_cmd`), `reference` (`q_ref`)
+  or `state` (measured).
+- **The action's gripper** comes from `--gripper-source` — `command` (`g_cmd`) or `state` (measured)
+  — chosen **independently** of the joints.
+
+The two halves of the action want opposite sources for a compliant-but-grasping task. With compliance
+on, the arm's `q_cmd`/`q_ref` carry an F/T spring correction a vision policy can't reproduce, so you
+want the **measured** arm (`--action-source state`). But the gripper has no compliance, and its
+measured position saturates against the held object, so you want the **commanded** gripper
+(`--gripper-source command`). `--gripper-source` is **required** (no default — you must choose, so the
+gripper's source is never assumed), so the clean-grasp recipe is `--action-source state
+--gripper-source command` (measured arm + commanded gripper); `--gripper-source state` reproduces the
+older coupled behavior where `--action-source state` also made the gripper measured. The chosen
+`action_source` and `gripper_source` are recorded in
+`<root>/ur5vla_config.json` so a dataset's provenance is unambiguous.
 
 How frames are built, trimmed, named and written: [architecture.md](architecture.md#dataset-conversion).
+
+**Config consistency (checked before converting).** The converter checks every episode shares a
+config **fingerprint** — a hash of the setup that decides whether runs are *compatible to pool*: the
+same data columns (cameras, gripper, F/T sensor) and the same compliance (on/off and its settings).
+It deliberately ignores what doesn't change what a frame contains: `policy` (the checkpoint changes
+as you train), `control` (policy-run chunking), `logging`, `sim`, the default `prompt`, the whole
+`safety` section (backstop limits bound motion, they don't shape it), and `robot.start_q_deg` /
+`robot.start_poses` (a per-run choice). A mismatch is an error that names the differing section(s)
+and the example runs; pass `--allow-config-mismatch` to pool them anyway (the largest group's config
+is recorded). This stops demos with, say, a different compliance stiffness or camera exposure being
+silently mixed into one training set — the compliance parameters in particular
+[must match between demo and inference](#45-leader-arm) for a compliant policy.
+
+Beside the dataset it writes `<root>/ur5vla_config.json`: the fingerprint, the `compliance` block,
+the `schema` (state/action columns and cameras — the "number of columns"), `has_reference` (whether
+every episode recorded `q_ref`, the commanded reference — `true` means it can also train the
+reference/Option-2 policy; `false` still trains the standard policy), and the full config. So
+datasets from different demo runs can be matched (same fingerprint) or told apart when several kinds
+of data exist. Each recording also stamps its own `config_fingerprint` into `meta.json`.
 
 **Output**, besides the dataset:
 - **Per episode:** frames and seconds kept, idle frames trimmed, how often the deadman was
@@ -1013,7 +1202,8 @@ openpi trains from dataset format v2.1, so run the same converter inside openpi'
 ```bash
 cd ~/abhay_ws/openpi
 PYTHONPATH=$HOME/abhay_ws/ur5-VLA/src uv run python -m ur5vla.convert $HOME/abhay_ws/ur5-VLA/runs/<run>_demo \
-    --repo-id <hf-user>/ur5_pick --root $HOME/.cache/huggingface/lerobot/<hf-user>/ur5_pick --fps 15
+    --repo-id <hf-user>/ur5_pick --root $HOME/.cache/huggingface/lerobot/<hf-user>/ur5_pick --fps 15 \
+    --gripper-source command
 ```
 
 - **Options:** the same as [5.1](#51-ur5vla-to-lerobot).
@@ -1046,6 +1236,10 @@ python -m lerobot.async_inference.policy_server --host=127.0.0.1 --port=8080 --f
 It starts with no model: each run's policy file chooses one, and the server loads it when the run
 connects ([how](architecture.md#policy-backends)).
 
+Ctrl-C (or SIGTERM) now shuts it down gracefully: it drains in-flight inference and releases the
+CUDA context cleanly, so the open driver isn't left faulted. That lives in the vendored
+`policy_server.py` patch — if a `lerobot` reinstall wiped it, re-apply per §2.2.
+
 **Restart it between `ur5vla` commands** on the 12 GB GPU. Each command makes the server load its
 model again, and two copies of π₀.₅ don't fit. To switch models, change the policy file.
 
@@ -1074,7 +1268,7 @@ uv run scripts/serve_policy.py [--port=8000] [--default_prompt="..."] [--record]
 
 | Key | Backend | Meaning |
 |---|---|---|
-| `backend` | both | `openpi`, `lerobot` or `replay` |
+| `backend` | both | `openpi`, `lerobot`, `replay` or `door`, or `package.module:Class` for a backend of your own (a `PolicyBackend` subclass) |
 | `host`, `port` | both | Where the server listens |
 | `action_hz` | both | Rate of the training data's actions; sets the chunk's step spacing |
 | `camera_map` | both | Logical camera (`base`, `wrist`) → the policy's camera name |
@@ -1101,6 +1295,11 @@ uv run scripts/serve_policy.py [--port=8000] [--default_prompt="..."] [--record]
 | `lerobot_pi05_base.yaml` | Plumbing test only, against the bfloat16 base copy; never run it on the arm |
 | `openpi_ur5_finetuned.yaml` | Template for an openpi model trained on this cell's data |
 | `lerobot_ur5_finetuned.yaml` | Template for a LeRobot model trained on this cell's data |
+| `door_rl.yaml` | The printer-door RL policy (in-process, no server; with `-c configs/door.yaml`). Its own runbook: [door-policy.md](door-policy.md) |
+
+`ur5vla run --shadow` runs any policy on the live sensors, with every safety check, but sends the
+arm and gripper nothing during an episode; the commands it would have sent are recorded. The moves to
+the calibration and start poses before each episode still happen, after confirmation.
 
 ### 6.4 `ur5vla policy-check`
 
@@ -1329,8 +1528,40 @@ system RAM.
    `<output_dir>/checkpoints/last/pretrained_model`, as an absolute path.
 2. Follow [6.1](#61-start-the-lerobot-server), then [6.4](#64-ur5vla-policy-check), then [6.5](#65-ur5vla-run).
 
-LoRA checkpoints must be merged into the base model first, because the server's `from_pretrained`
-ignores adapters. There's no merge script in this repo yet.
+**LoRA checkpoints must be merged into the base model first.** The server has no PEFT path — it calls
+`from_pretrained(path)` directly (bypassing `make_policy`'s adapter branch), which expects a full
+`model.safetensors` and will not load or apply a raw LoRA adapter dir. lerobot has no merge-to-disk entrypoint — its PEFT path, `make_policy(... use_peft=True)`,
+returns a *live* adapter model for in-process inference (and needs dataset/env metadata to derive the
+feature shapes); it never writes a merged checkpoint. So merge with `scripts/merge_lora.py`, which
+calls lerobot's own load primitives + peft's `merge_and_unload` (it reads the feature shapes baked into
+the checkpoint's `config.json`, so it needs no dataset present):
+
+    # 1. (cloud runs) Pull the checkpoint off the RunPod network volume over its S3 API — no pod needed.
+    #    Make an "S3 API key" at console.runpod.io/user/credentials (the S3 API keys tab; this is a
+    #    SEPARATE credential from the RunPod API key), then `aws configure` with it. In lerobot the
+    #    `last` entry is a 6-byte symlink-target string over S3, and step dirs are zero-padded (012000),
+    #    so copy the numbered dir, not `last`.
+    E=https://s3api-us-nc-1.runpod.io/        # endpoint for the volume's datacenter (here US-NC-1)
+    aws s3 ls --region US-NC-1 --endpoint-url $E s3://<VOLUME_ID>/runs/<RUN>/checkpoints/   # see steps
+    aws s3 cp --recursive --region US-NC-1 --endpoint-url $E \
+        s3://<VOLUME_ID>/runs/<RUN>/checkpoints/<STEP>/  ~/abhay_ws/checkpoints/<RUN>_<STEP>/
+
+    # 2. Merge the adapter into the base weights. CPU is the default and the right call: a one-time,
+    #    latency-insensitive op needing ~8–9 GB RAM, vs a 12 GB GPU being tight for the transient
+    #    base+adapter peak. Downloads pi05_base (~8 GB, public) on first run; `export HF_TOKEN=hf_...`
+    #    if the PaliGemma processor trips a gated-repo error. `--device cuda` works but can OOM on 12 GB.
+    ~/abhay_ws/lerobot/.venv/bin/python scripts/merge_lora.py \
+        ~/abhay_ws/checkpoints/<RUN>_<STEP>/pretrained_model \
+        ~/abhay_ws/checkpoints/<RUN>_<STEP>_merged/pretrained_model
+
+    # 3. Point `pretrained_name_or_path` (above) at the *_merged/pretrained_model dir. Set
+    #    `include_ft_state` to match the checkpoint's `observation.state` dim: 7 = 6 joints + gripper
+    #    (no F/T, leave false); 13 = +6 F/T (set true). merge_lora.py prints these dims; or read them
+    #    from the checkpoint's config.json `input_features`.
+
+`merge_lora.py` also copies the `policy_preprocessor*`/`policy_postprocessor*` files, which
+`save_pretrained` does NOT write — they hold the q01/q99 normalization statistics, and without them the
+merged model de/normalizes wrong and the arm gets garbage actions.
 
 ### 7.3 openpi
 
@@ -1482,7 +1713,7 @@ stable device ID ([3.3](#33-cameras)). Every configured camera is recorded in ev
 
 ```bash
 .venv-lerobot/bin/ur5vla to-lerobot runs/<run>_demo --repo-id <hf-user>/cube --fps 15 \
-    --root $HOME/abhay_ws/datasets/cube_cams \
+    --root $HOME/abhay_ws/datasets/cube_cams --gripper-source command \
     --camera-set front=base,wrist --camera-set side=side,wrist --camera-set both=base,wrist,side
 ```
 
@@ -1526,6 +1757,7 @@ difference in success rate can be chance.
 | `chunks arrive every … the arm will hold` | `safety.watchdog_max_s` below the expected gap | Raise or unset it, or raise `refill_fraction` |
 | An episode ends with `safety: step` right after starting | The first targets are far from the current pose (wrong policy or start pose) | `policy-check`: the step-0 distance should be small |
 | An OAK isn't found, or `cameras` times out on it | Another program holds it (OAK Viewer, a second `ur5vla`) | Close that program; one at a time can use an OAK |
+| `[depthai] Device … has crashed` on quit | On exit the OAK is closed first and cleanly so its 1.5 s watchdog shuts down with it, not after it; a stray dump can still appear if a close is slow. The next session also retries the connection for a few seconds while the device re-enumerates | Usually harmless and self-recovers. If the next session still can't find it, replug the OAK. To silence the dumps, `export DEPTHAI_DISABLE_CRASHDUMP_COLLECTION=1` |
 | `Robotiq gripper: no answer on …` | No 24 V, wrong port or address, or RS-485 wiring | Check the gripper's LED, `ls /dev/serial/by-id/`, `gripper.slave_id` |
 | `Permission denied` on the gripper port | No access to the serial device | `sudo usermod -aG dialout $USER`, then log in again |
 | An episode ends with `violation: gripper` | Lost link, a gripper fault, or lost activation | `ur5vla gripper -c configs/cell.yaml` shows it; `--activate` clears a major fault |

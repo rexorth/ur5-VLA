@@ -1,4 +1,12 @@
-"""Run configuration: one YAML file defines robot, cameras, policy, control, safety and logging.
+"""Run configuration: a YAML file defines robot, cameras, policy, control, safety and logging.
+
+A config file may be one flat file (the whole cell in one place, as `dry_run.yaml` is), or a
+**master** that pulls in per-section files with a top-level `include:` list -- a path, or a list of
+paths, relative to the master's own directory. The included files' top-level sections are merged in
+order (nested dicts deep-merged, later wins on a leaf conflict), and the master's own inline
+sections override its includes. `configs/default.yaml` is the master used when no `-c` is given;
+`configs/sections/` holds one file per section. This keeps the sections swappable without retyping
+the command line -- edit the master's include list, or point `-c` at another master.
 
 Switching between openpi and LeRobot changes only the `policy:` block. Unknown keys are errors, not
 warnings: a typo in a safety limit must not silently fall back to a default.
@@ -7,6 +15,8 @@ warnings: a typo in a safety limit must not silently fall back to a default.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
@@ -46,10 +56,49 @@ class ServoJConfig:
 
 
 @dataclass
+class ComplianceConfig:
+    """Admittance (spring) compliance during leader teleop: instead of tracking the leader rigidly,
+    the arm yields along the measured F/T force so a steady external force F settles the command
+    F / stiffness metres off the leader's pose. Needs an F/T sensor (ft_sensor); the measured Axia
+    wrench is used (UR's own forceMode can't see it). safety.ft_limit_n / ft_limit_nm stay the hard
+    backstop. First-order admittance: D*dx/dt + K*dx = F, per compliant Cartesian axis."""
+    enabled: bool = False
+    stiffness_n_m: float = 2000.0       # translational virtual spring K (N/m)
+    damping_n_s_m: float = 400.0        # translational damping D (N·s/m): settled, non-oscillating
+    rot_stiffness_nm_rad: float = 20.0  # rotational K (N·m/rad), for compliant rotation axes
+    rot_damping_nm_s_rad: float = 4.0
+    deadband_n: float = 5.0             # ignore force below this per axis (noise, residual gravity bias)
+    deadband_nm: float = 0.5
+    max_offset_m: float = 0.05          # cap on how far (translational) the arm yields from the command
+    max_offset_rad: float = 0.2         # cap on the rotational yield
+    # Which Cartesian DoF are compliant, base frame: x y z (roll pitch yaw). Default: translation only.
+    axes: list[int] = field(default_factory=lambda: [1, 1, 1, 0, 0, 0])
+    damping_ls: float = 0.05            # damped-least-squares lambda for J^+ near singularities
+    force_sign: float = 1.0             # flip to -1 if the arm yields the wrong way (check on hardware)
+
+    def __post_init__(self):
+        if len(self.axes) != 6 or any(a not in (0, 1) for a in self.axes):
+            raise ConfigError('robot.compliance.axes needs 6 values, each 0 or 1 (x y z rx ry rz)')
+        for key in ('stiffness_n_m', 'damping_n_s_m', 'rot_stiffness_nm_rad', 'rot_damping_nm_s_rad'):
+            if getattr(self, key) <= 0:
+                raise ConfigError(f'robot.compliance.{key} must be > 0')
+        for key in ('deadband_n', 'deadband_nm', 'max_offset_m', 'max_offset_rad', 'damping_ls'):
+            if getattr(self, key) < 0:
+                raise ConfigError(f'robot.compliance.{key} must be >= 0')
+        if self.force_sign not in (1, -1, 1.0, -1.0):
+            raise ConfigError('robot.compliance.force_sign must be 1 or -1')
+        self.force_sign = float(self.force_sign)
+
+
+@dataclass
 class RobotConfig:
     ip: str = '192.168.10.125'
     rate_hz: float = 125.0          # CB3 RTDE maximum
+    # Fail with a clear message if the controller's RTDE port can't be reached within this long,
+    # instead of ur_rtde blocking forever (e.g. the network is down or robot.ip is wrong).
+    connect_timeout_s: float = 2.0
     servoj: ServoJConfig = field(default_factory=ServoJConfig)
+    compliance: ComplianceConfig = field(default_factory=ComplianceConfig)
     # moveJ here (slowly, after confirmation) before every episode. None = start where the arm is.
     start_q_deg: list[float] | None = None
     # Named start poses, say one per task; `--start NAME` on run and demo uses one instead.
@@ -61,6 +110,10 @@ class RobotConfig:
     def __post_init__(self):
         if isinstance(self.servoj, dict):
             self.servoj = from_dict(ServoJConfig, self.servoj, 'robot.servoj')
+        if isinstance(self.compliance, dict):
+            self.compliance = from_dict(ComplianceConfig, self.compliance, 'robot.compliance')
+        if self.connect_timeout_s <= 0:
+            raise ConfigError('robot.connect_timeout_s must be > 0')
         if self.start_q_deg is not None and len(self.start_q_deg) != 6:
             raise ConfigError('robot.start_q_deg needs 6 values')
         if not isinstance(self.start_poses, dict):
@@ -101,6 +154,20 @@ class SafetyConfig:
     # pose if there is one (ft_sensor), else the CB3's joint-current estimate. None disables.
     ft_limit_n: float | None = 30.0
     ft_limit_nm: float | None = None
+    # Torque fallback: when an F/T sensor's torque axis saturates (reads at its rated range, e.g. the
+    # Axia SI-150-8's ~5 N·m pulling a stuck part), its torque reading is no longer trustworthy. With
+    # this set, the torque limit then switches to the CB3 joint-current estimate (|T| of state.wrench)
+    # checked against this higher cap, so the move continues past the sensor's range while still
+    # guarded; the UR's protective stop stays the hard backstop. None = off (saturation just trips
+    # ft_limit_nm on the clipped reading, as before). Force is unaffected (its axes don't saturate).
+    ft_limit_nm_estimate: float | None = None
+    # On the CONTACT wrench, per axis: the F/T sensor's binned readings (RobotState.ft_min / ft_max)
+    # less the tool's weight (ft_sensor.tool_mass_kg / tool_com_m, relative to the calibration pose
+    # where the sensor was zeroed), so the limit does not drift as the wrist turns. Any |F_axis| over
+    # contact_limit_n or |T_axis| over contact_limit_nm stops the arm. None disables. Needs an F/T
+    # sensor and the tool model; the raw ft_limit_n / ft_limit_nm stay as the backstop.
+    contact_limit_n: float | None = None
+    contact_limit_nm: float | None = None
     # Hold when a chunk is overdue: none arrived within watchdog_factor x the expected gap
     # between chunks, max((1 - control.refill_fraction) x chunk duration, last latency).
     watchdog_factor: float = 1.5
@@ -121,7 +188,8 @@ class SafetyConfig:
             raise ConfigError('safety.watchdog_factor must be > 1 (it is a margin over the expected gap)')
         if self.watchdog_max_s is not None and self.watchdog_max_s <= 0:
             raise ConfigError('safety.watchdog_max_s must be > 0, or null for no cap')
-        for key in ('max_tcp_speed_m_s', 'max_tracking_error_deg', 'ft_limit_n', 'ft_limit_nm'):
+        for key in ('max_tcp_speed_m_s', 'max_tracking_error_deg', 'ft_limit_n', 'ft_limit_nm',
+                    'ft_limit_nm_estimate', 'contact_limit_n', 'contact_limit_nm'):
             if getattr(self, key) is not None and getattr(self, key) <= 0:
                 raise ConfigError(f'safety.{key} must be > 0, or null to disable')
         if self.max_step_rad <= 0:
@@ -242,6 +310,15 @@ class FTSensorConfig:
     # The calibration pose, joint degrees: before each demo (and `ur5vla prepare`) the arm moves
     # here, still and touching nothing, and the sensor is zeroed. Required with a sensor.
     tare_q_deg: list[float] | None = None
+    # RobotState.ft_min / ft_max are taken over the raw readings averaged into bins of this length,
+    # s (a simulator reads its contact force about this often), not over single noisy readings.
+    peak_bin_s: float = 0.002
+    # The tool stack past the sensor (its mounts, the gripper, the camera), for taking its weight off
+    # the reading: mass, kg, and centre of mass, m, from the sensor's torque origin in the flange's
+    # axes. Fitted on the 2026-11-06 door demo (episode 8). Used only where a contact wrench is
+    # needed (safety.contact_limit_n / _nm, a policy that reads it); null mass = no model.
+    tool_mass_kg: float | None = 1.324
+    tool_com_m: list[float] = field(default_factory=lambda: [0.0020, -0.0026, 0.0549])
 
     def __post_init__(self):
         if self.type not in FT_SENSOR_TYPES:
@@ -250,6 +327,12 @@ class FTSensorConfig:
             raise ConfigError('ft_sensor.timeout_s and connect_timeout_s must be > 0')
         if self.tare_q_deg is not None and len(self.tare_q_deg) != 6:
             raise ConfigError('ft_sensor.tare_q_deg needs 6 values')
+        if self.peak_bin_s <= 0:
+            raise ConfigError('ft_sensor.peak_bin_s must be > 0')
+        if self.tool_mass_kg is not None and not 0 < self.tool_mass_kg < 20:
+            raise ConfigError('ft_sensor.tool_mass_kg must be in kg, between 0 and 20, or null')
+        if len(self.tool_com_m) != 3 or max(map(abs, self.tool_com_m)) > 0.5:
+            raise ConfigError('ft_sensor.tool_com_m needs 3 values in metres')
 
 
 LEADER_TYPES = ('none', 'gello_as5600')
@@ -370,6 +453,22 @@ class BaseFrame:
 
 
 @dataclass
+class CameraView:
+    """A saved MuJoCo free-camera viewpoint, shared by the sim scripts: scripts/sim_camera_align.py
+    prints one to paste here, and both it and scripts/leader_mujoco.py start the viewer from it.
+    azimuth/elevation in degrees, distance in metres, lookat the orbit point in the scene frame."""
+    azimuth: float = 90.0
+    elevation: float = -45.0
+    distance: float = 2.0
+    lookat: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+
+    def __post_init__(self):
+        if not isinstance(self.lookat, (list, tuple)) or len(self.lookat) != 3:
+            raise ConfigError('sim.camera.lookat needs 3 values (x y z, metres)')
+        self.lookat = [float(v) for v in self.lookat]
+
+
+@dataclass
 class SimConfig:
     """The MuJoCo dry-run of the leader arm (scripts/leader_mujoco.py): where its scene is and how
     the robot sits in it, so the sim matches the real cell. The arm still starts at
@@ -377,10 +476,27 @@ class SimConfig:
     scene: str | None = None        # path to the UR5 MuJoCo scene XML; null = the script's default
     base: BaseFrame = field(default_factory=BaseFrame)   # the robot base's pose in the scene
     fps: float = 60.0               # viewer update rate
+    # Vertical field of view of the sim camera (degrees); null = MuJoCo's default (45). Set it to the
+    # real camera's VFOV so the sim overlay matches its perspective (sim_camera_align reads the OAK's
+    # intrinsics -> VFOV). Applied by both sim scripts, independent of the saved viewpoint below.
+    fovy: float | None = None
+    # Opacity of the leader-sim window that teleop/demo open (0 < a <= 1), so it can be dragged over
+    # the camera view as a see-through overlay like scripts/sim_camera_align.py. 1.0 = opaque. Needs a
+    # compositor on X11. [ / ] adjust it live in the window.
+    opacity: float = 0.65
+    # Saved camera viewpoint for the sim viewer; null = MuJoCo's default free camera. Set it with
+    # scripts/sim_camera_align.py (it prints the block to paste), then leader_mujoco starts there too.
+    camera: CameraView | None = None
 
     def __post_init__(self):
         if isinstance(self.base, dict):
             self.base = from_dict(BaseFrame, self.base, 'sim.base')
+        if isinstance(self.camera, dict):
+            self.camera = from_dict(CameraView, self.camera, 'sim.camera')
+        if self.fovy is not None and self.fovy <= 0:
+            raise ConfigError('sim.fovy must be > 0 (vertical field of view, degrees)')
+        if not 0.0 < self.opacity <= 1.0:
+            raise ConfigError('sim.opacity must be in (0, 1] (leader-sim window opacity)')
 
 
 @dataclass
@@ -398,19 +514,28 @@ class RunConfig:
     sim: SimConfig = field(default_factory=SimConfig)
     prompt: str = ''
     source: str | None = None           # path the config was loaded from
-    raw: dict[str, Any] = field(default_factory=dict)  # as loaded, saved with every episode
+    raw: dict[str, Any] = field(default_factory=dict)  # merged, as parsed; saved with every episode
+    # Top-level section -> the file that last defined it (for in-place write-backs when a config is
+    # split across files; empty for a config built with parse() directly).
+    sources: dict[str, str] = field(default_factory=dict)
 
 
 SECTIONS = ('robot', 'cameras', 'policy', 'control', 'safety', 'logging', 'teleop', 'gripper', 'ft_sensor',
             'leader', 'sim', 'prompt')
 ROTATIONS = (0, 90, 180, 270)       # cameras.<name>.rotate, degrees clockwise
+DEFAULT_CONFIG = 'configs/default.yaml'     # used when no -c/--config is given
+INCLUDE_KEY = 'include'             # a master config's list of per-section files to pull in
 
 
 def parse(raw: dict[str, Any], source: str | None = None) -> RunConfig:
     unknown = sorted(set(raw) - set(SECTIONS))
     if unknown:
         raise ConfigError(f'unknown top-level key(s) {unknown}; expected some of {list(SECTIONS)}')
-    cameras = raw.get('cameras') or {}
+    # `name: null` in a master removes a camera one of its includes defined, so a master can run a
+    # subset of the cell's cameras without editing the shared cameras.yaml (configs/engineered.yaml
+    # drops the second OAK that way). Sections merge by key, so there is otherwise no way to take
+    # an entry away.
+    cameras = {name: cam for name, cam in (raw.get('cameras') or {}).items() if cam is not None}
     for name, cam in cameras.items():
         if not isinstance(cam, dict) or 'type' not in cam:
             raise ConfigError(f'cameras.{name} needs a `type`')
@@ -419,17 +544,28 @@ def parse(raw: dict[str, Any], source: str | None = None) -> RunConfig:
                               f'got {cam["rotate"]!r}')
     policy = raw.get('policy') or {}
     if policy and 'backend' not in policy:
-        raise ConfigError('policy.backend is required (openpi | lerobot | replay)')
+        raise ConfigError('policy.backend is required (openpi | lerobot | replay | scripted | door, '
+                          'or package.module:Class)')
+    safety = from_dict(SafetyConfig, raw.get('safety'), 'safety')
+    ft_sensor = from_dict(FTSensorConfig, raw.get('ft_sensor'), 'ft_sensor')
+    if safety.contact_limit_n is not None or safety.contact_limit_nm is not None:
+        missing = [what for what, absent in (('an F/T sensor (ft_sensor.type)', ft_sensor.type == 'none'),
+                                             ('ft_sensor.tool_mass_kg', ft_sensor.tool_mass_kg is None),
+                                             ('ft_sensor.tare_q_deg', ft_sensor.tare_q_deg is None))
+                   if absent]
+        if missing:
+            raise ConfigError(f"safety.contact_limit_n / contact_limit_nm need {', '.join(missing)}: the "
+                              f"contact wrench is the reading less the tool's weight since the tare pose")
     return RunConfig(
         robot=from_dict(RobotConfig, raw.get('robot'), 'robot'),
         cameras=cameras,
         policy=policy,
         control=from_dict(ControlConfig, raw.get('control'), 'control'),
-        safety=from_dict(SafetyConfig, raw.get('safety'), 'safety'),
+        safety=safety,
         logging=from_dict(LoggingConfig, raw.get('logging'), 'logging'),
         teleop=from_dict(TeleopConfig, raw.get('teleop'), 'teleop'),
         gripper=from_dict(GripperConfig, raw.get('gripper'), 'gripper'),
-        ft_sensor=from_dict(FTSensorConfig, raw.get('ft_sensor'), 'ft_sensor'),
+        ft_sensor=ft_sensor,
         leader=from_dict(LeaderConfig, raw.get('leader'), 'leader'),
         sim=from_dict(SimConfig, raw.get('sim'), 'sim'),
         prompt=str(raw.get('prompt') or ''),
@@ -438,18 +574,138 @@ def parse(raw: dict[str, Any], source: str | None = None) -> RunConfig:
     )
 
 
+def _read_yaml(path: Path) -> dict[str, Any]:
+    try:
+        with path.open() as f:
+            doc = yaml.safe_load(f) or {}
+    except FileNotFoundError as exc:
+        raise ConfigError(f'config file not found: {path}') from exc
+    except yaml.YAMLError as exc:
+        raise ConfigError(f'{path}: {exc}') from exc
+    if not isinstance(doc, dict):
+        raise ConfigError(f'{path}: a config file must be a mapping of sections, got {type(doc).__name__}')
+    return doc
+
+
+def _deep_merge(base: Any, overlay: Any) -> Any:
+    """Merge overlay onto base: nested dicts are merged key by key, anything else overlay replaces."""
+    if isinstance(base, dict) and isinstance(overlay, dict):
+        out = dict(base)
+        for k, v in overlay.items():
+            out[k] = _deep_merge(out.get(k), v)
+        return out
+    return overlay
+
+
+def _resolve(path: Path, seen: frozenset[Path]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Read a config file and merge in whatever its `include:` names, recursively. Returns the
+    merged sections and, for each top-level section, the file that last set it (for write-backs).
+    Includes are relative to the file that names them; later includes and the file's own sections
+    win on conflict. Raises on an include cycle."""
+    rp = path.resolve()
+    if rp in seen:
+        raise ConfigError(f'config include cycle: {path} includes itself')
+    seen = seen | {rp}
+    doc = _read_yaml(path)
+    includes = doc.pop(INCLUDE_KEY, []) or []
+    if isinstance(includes, (str, Path)):
+        includes = [includes]
+    if not isinstance(includes, list):
+        raise ConfigError(f'{path}: `{INCLUDE_KEY}` must be a path or a list of paths')
+    merged: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    for inc in includes:
+        inc_path = path.parent / str(inc)
+        sub, sub_sources = _resolve(inc_path, seen)
+        for key, value in sub.items():
+            merged[key] = _deep_merge(merged.get(key), value)
+            sources[key] = sub_sources.get(key, str(inc_path))
+    for key, value in doc.items():          # the file's own sections override its includes
+        merged[key] = _deep_merge(merged.get(key), value)
+        sources[key] = str(path)
+    return merged, sources
+
+
 def load(path: str | Path, policy_path: str | Path | None = None,
          teleop_path: str | Path | None = None) -> RunConfig:
-    """Load a cell config. `policy_path` names a file holding just a policy block, which replaces
-    the cell's `policy:`. That way openpi and LeRobot runs share one cell file and can differ in
-    nothing else. `teleop_path` does the same for `teleop:` (e.g. a 4-DoF gamepad mapping)."""
+    """Load a config file, resolving any `include:` of per-section files (see the module docstring).
+    `policy_path` names a file holding just a policy block, which replaces the config's `policy:`;
+    that way openpi and LeRobot runs share one config and differ in nothing else. `teleop_path`
+    does the same for `teleop:` (e.g. a 4-DoF gamepad mapping).
+
+    A policy file may also carry two keys that are not backend parameters and are lifted out here, so
+    each policy is self-contained and does not depend on the shared control.yaml / robot.yaml:
+      control     a mapping of control settings (refill_fraction, crossfade_steps, max_episode_s);
+                  merged over the config's control section, the policy file winning. Lets a 30 Hz and
+                  a 15 Hz policy carry their own chunking without editing a shared file.
+      compliance  a bool: run the admittance spring at inference. Overrides robot.compliance.enabled
+                  (the spring's parameters stay in robot.compliance), so inference-time compliance is
+                  independent of whatever the demos were recorded with."""
     path = Path(path)
-    with path.open() as f:
-        raw = yaml.safe_load(f) or {}
+    raw, sources = _resolve(path, frozenset())
     source = str(path)
-    for section, block_path in (('policy', policy_path), ('teleop', teleop_path)):
-        if block_path is not None:
-            with Path(block_path).open() as f:
-                raw[section] = yaml.safe_load(f) or {}
-            source += f' + {block_path}'
-    return parse(raw, source=source)
+    if teleop_path is not None:
+        raw['teleop'] = _read_yaml(Path(teleop_path))
+        sources['teleop'] = str(teleop_path)
+        source += f' + {teleop_path}'
+    if policy_path is not None:
+        block = dict(_read_yaml(Path(policy_path)))
+        ctrl = block.pop('control', None)
+        comp = block.pop('compliance', None)
+        if ctrl is not None:
+            if not isinstance(ctrl, dict):
+                raise ConfigError(f'{policy_path}: policy `control` must be a mapping of control settings')
+            raw['control'] = _deep_merge(raw.get('control'), ctrl)
+            sources['control'] = str(policy_path)
+        if comp is not None:
+            if not isinstance(comp, bool):
+                raise ConfigError(f'{policy_path}: policy `compliance` must be true or false')
+            robot = dict(raw.get('robot') or {})
+            robot['compliance'] = {**(robot.get('compliance') or {}), 'enabled': comp}
+            raw['robot'] = robot
+        raw['policy'] = block
+        sources['policy'] = str(policy_path)
+        source += f' + {policy_path}'
+    cfg = parse(raw, source=source)
+    cfg.sources = sources
+    return cfg
+
+
+# The fingerprint answers "are these runs incompatible to pool?" -- same data columns and the same
+# compliance (on/off and its settings) -- not "is every setting identical". So it covers the
+# signal-shaping setup (the arm and its compliance, the cameras, the gripper, the F/T sensor, the
+# teleop/leader input) and leaves out what does not change what a frame contains:
+#   policy    the inference target (host/port/checkpoint) -- changes every time you train a model
+#   control   chunking/crossfade, used only when running a policy
+#   logging   recorder verbosity
+#   sim       the MuJoCo viewer scene
+#   prompt    the default task (the real per-episode task is recorded per episode)
+#   safety    backstop limits (force/speed/step caps, workspace) -- bound motion, don't shape it
+#   robot.start_q_deg / robot.start_poses   a per-run choice (e.g. A/B start positions), not a setup
+# An entry is a whole section ("safety") or one field of a section ("robot.start_poses").
+# (Whether q_ref -- the commanded reference -- was recorded is a separate capability, tracked per
+# dataset in convert's sidecar, not here: a dataset without it still trains the non-q_ref policy.)
+FINGERPRINT_EXCLUDE = ('policy', 'control', 'logging', 'sim', 'prompt', 'safety',
+                       'robot.start_q_deg', 'robot.start_poses')
+
+
+def fingerprinted_config(raw: dict[str, Any]) -> dict[str, Any]:
+    """The part of a raw config the fingerprint covers: FINGERPRINT_EXCLUDE removed, whole sections
+    and single section fields alike."""
+    kept = {}
+    for section, value in (raw or {}).items():
+        if section in FINGERPRINT_EXCLUDE:
+            continue
+        drop = {e.split('.', 1)[1] for e in FINGERPRINT_EXCLUDE if e.startswith(section + '.')}
+        if drop and isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k not in drop}
+        kept[section] = value
+    return kept
+
+
+def config_fingerprint(raw: dict[str, Any]) -> str:
+    """A stable SHA-256 of fingerprinted_config(raw), so runs that are compatible to pool share a
+    fingerprint and incompatible ones do not. The serialization is canonical -- key order and
+    formatting do not matter, only content -- so two configs that mean the same thing hash the same."""
+    canon = json.dumps(fingerprinted_config(raw), sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(canon.encode()).hexdigest()

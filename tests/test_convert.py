@@ -1,6 +1,7 @@
 """Recorded demos -> frames -> a LeRobot dataset (written and read back with the installed LeRobot)."""
 
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,10 +9,11 @@ import pytest
 from ur5vla import config as config_mod
 from ur5vla.cameras import build_cameras
 from ur5vla.control.teleop import TeleopSession
-from ur5vla.convert import (EpisodeReport, check_stats, count_events, coverage_grid, episode_frames,
-                            episode_grasps, find_episodes, kept_frames, state_names, write_coverage,
-                            write_dataset)
-from ur5vla.recording import EpisodeRecorder
+from ur5vla.config import config_fingerprint
+from ur5vla.convert import (Episode, EpisodeReport, check_config_consistency, check_stats, count_events,
+                            coverage_grid, episode_frames, episode_grasps, find_episodes, kept_frames,
+                            state_names, write_coverage, write_dataset)
+from ur5vla.recording import META, EpisodeRecorder
 from ur5vla.robot import NoGripper, SimArm
 from ur5vla.robot.kinematics import tool_point
 from ur5vla.teleop.gamepad import GamepadState
@@ -110,9 +112,11 @@ def scripted_episode(path, rate=125.0, cam_fps=30, ft_zeroed=True):
     ft = np.tile([1.0, -2.0, 5.0, 0.1, -0.05, 0.02], (len(t), 1))
     ft[:, 2] += np.where((s >= 2.5) & (s < 5.0), 2.0, 0.0)
     cols = dict(t=t, q=q_cmd, qd=np.zeros_like(q_cmd), tcp_pose=tcp, wrench=np.zeros_like(q_cmd), gripper=g,
-                q_cmd=q_cmd, g_cmd=g_cmd, mode=np.ones(len(t), int), loop_dt=np.full(len(t), 1 / rate), ft=ft)
+                q_cmd=q_cmd, g_cmd=g_cmd, mode=np.ones(len(t), int), loop_dt=np.full(len(t), 1 / rate), ft=ft,
+                q_ref=q_cmd)   # rigid synthetic demo: reference == command
     path.mkdir(parents=True)
-    np.savez(path / TICKS, **{k: cols[k] for k in TICK_FIELDS})
+    # Recorded before ft_min/ft_max were logged: convert must read such episodes too.
+    np.savez(path / TICKS, **{k: cols[k] for k in TICK_FIELDS if k in cols})
     (path / META).write_text(json.dumps({'kind': 'demo', 'prompt': 'put the cube in the container',
                                          'outcome': {'label': 'success'},
                                          **({'ft_tare': {'q_deg': [0.0] * 6, 'drift': [0.0] * 6}} if ft_zeroed else {})}))
@@ -127,6 +131,61 @@ def scripted_episode(path, rate=125.0, cam_fps=30, ft_zeroed=True):
         rows.append(f'{i},{tc},rgb/{i:06d}.jpg,')
     (cam / 'index.csv').write_text('\n'.join(rows) + '\n')
     return find_episodes([path])[0]
+
+
+def _meta_only_episode(d, config, stamp=True):
+    """A minimal episode dir: just a meta.json carrying a config (optionally the record-time fp)."""
+    import json
+    d.mkdir(parents=True)
+    meta = {'kind': 'demo', 'prompt': 'p', 'outcome': {'label': 'success'}, 'config': config}
+    if stamp:
+        meta['config_fingerprint'] = config_fingerprint(config)
+    (d / META).write_text(json.dumps(meta))
+    return d
+
+
+def test_find_episodes_reads_and_recomputes_the_config_fingerprint(tmp_path):
+    cfg = {'robot': {'ip': 'x', 'compliance': {'enabled': True}}, 'cameras': {'base': {}}}
+    stamped = find_episodes([_meta_only_episode(tmp_path / 'a', cfg, stamp=True)])[0]
+    recomputed = find_episodes([_meta_only_episode(tmp_path / 'b', cfg, stamp=False)])[0]
+    assert stamped.fingerprint == recomputed.fingerprint == config_fingerprint(cfg)  # stamp or compute
+
+
+def _ep_with(config):
+    return Episode(Path('.'), 'p', 'demo', 'success', config=config, fingerprint=config_fingerprint(config))
+
+
+def test_config_consistency_check(tmp_path):
+    base = {'robot': {'ip': '10.0.0.1', 'start_q_deg': [0, 0, 0, 0, 0, 0],
+                      'compliance': {'enabled': True, 'stiffness_n_m': 2000}},
+            'cameras': {'base': {'exposure_us': 20000}}, 'policy': {'host': 'a'}, 'safety': {'ft_limit_n': 90}}
+    run1 = tmp_path / 'run1'
+    for i in range(3):
+        _meta_only_episode(run1 / f'ep_{i:03d}', base)
+    eps = find_episodes([run1])
+    assert len({e.fingerprint for e in eps}) == 1
+    fp = check_config_consistency(eps)
+    assert fp == config_fingerprint(base)
+
+    # Ignored, so still one setup: a new checkpoint (policy), a different start pose, a looser limit.
+    for ignored in ({**base, 'policy': {'host': 'elsewhere', 'pretrained_name_or_path': '/ckpt/v2'}},
+                    {**base, 'robot': {**base['robot'], 'start_q_deg': [9, 9, 9, 9, 9, 9]}},
+                    {**base, 'robot': {**base['robot'], 'start_poses': {'a': [1, 2, 3, 4, 5, 6]}}},
+                    {**base, 'safety': {'ft_limit_n': 100, 'max_tcp_speed_m_s': 1.0}}):
+        assert check_config_consistency(eps + [_ep_with(ignored)]) == fp
+
+    # A different compliance stiffness IS a mismatch -> error that names the section.
+    stiffer = {**base, 'robot': {**base['robot'], 'compliance': {'enabled': True, 'stiffness_n_m': 800}}}
+    with pytest.raises(ValueError) as ei:
+        check_config_consistency(eps + [_ep_with(stiffer)])
+    assert 'different configs' in str(ei.value) and 'robot' in str(ei.value)
+    # A different camera exposure is also a mismatch (it shapes the image).
+    assert config_fingerprint({**base, 'cameras': {'base': {'exposure_us': 9999}}}) != fp
+    # ...but either mismatch is allowed through on request (majority config wins).
+    assert check_config_consistency(eps + [_ep_with(stiffer)], allow_mismatch=True) == fp
+
+    # No config recorded at all (older demos): skipped, not an error.
+    assert check_config_consistency([Episode(tmp_path, 'q', 'demo', 'success')]) == ''
 
 
 def test_idle_frames_are_trimmed_at_both_ends_and_pauses_squeezed(tmp_path):
@@ -178,6 +237,42 @@ def test_grasps_coverage_and_events(tmp_path):
     assert path.read_text().splitlines()[1].startswith('run/ep_000,grasp,')
 
 
+def test_action_source_selects_command_reference_or_state(tmp_path):
+    ep = scripted_episode(tmp_path / 'ep_000')
+    ticks = dict(np.load(ep.dir / 'ticks.npz'))
+    n = len(ticks['t'])
+    # Make the three joint signals distinguishable on joint 0, and the gripper measured != commanded.
+    for key, val in (('q_cmd', 0.30), ('q_ref', 0.20), ('q', 0.10)):
+        a = ticks[key].copy()
+        a[:, 0] = val
+        ticks[key] = a
+    ticks['g_cmd'] = np.full(n, 1.0)        # commanded: closed
+    ticks['gripper'] = np.full(n, 0.4)      # measured: partway
+    np.savez(ep.dir / 'ticks.npz', **ticks)
+
+    def mid(src, grip='command'):
+        frames = list(episode_frames(ep, FPS, {'base': 'base'}, trim=False,
+                                     action_source=src, gripper_source=grip))
+        f = frames[len(frames) // 2]
+        return float(f['action'][0]), float(f['action'][6])
+
+    # --action-source selects the 6 joints; the gripper defaults to the commanded g_cmd.
+    assert mid('command') == pytest.approx((0.30, 1.0))     # q_cmd + g_cmd
+    assert mid('reference') == pytest.approx((0.20, 1.0))    # q_ref + g_cmd
+    assert mid('state') == pytest.approx((0.10, 1.0))        # measured joints + commanded gripper
+    # --gripper-source is chosen independently of the joints.
+    assert mid('state', 'state') == pytest.approx((0.10, 0.4))      # measured joints + measured gripper
+    assert mid('command', 'state') == pytest.approx((0.30, 0.4))    # commanded joints + measured gripper
+    # observation.state is always the measured signal, regardless of the action source.
+    s = list(episode_frames(ep, FPS, {'base': 'base'}, trim=False, action_source='command'))[0]
+    assert s['observation.state'][0] == pytest.approx(0.10) and s['observation.state'][6] == pytest.approx(0.4)
+
+    # An episode that never recorded q_ref -> --action-source reference errors clearly.
+    np.savez(ep.dir / 'ticks.npz', **{k: v for k, v in ticks.items() if k != 'q_ref'})
+    with pytest.raises(ValueError, match='q_ref'):
+        list(episode_frames(ep, FPS, {'base': 'base'}, trim=False, action_source='reference'))
+
+
 def test_the_dataset_carries_the_quantiles_pi05_needs_and_flat_dimensions_are_flagged(tmp_path):
     pytest.importorskip('lerobot.datasets.lerobot_dataset')
     ep = scripted_episode(tmp_path / 'run' / 'ep_000')
@@ -189,3 +284,14 @@ def test_the_dataset_carries_the_quantiles_pi05_needs_and_flat_dimensions_are_fl
     flat = {w.split(':')[0]: w.split(':')[1].split('(')[0].strip().split(', ') for w in warnings}
     # Joint 0 and the gripper move; joints 1-5 never do in this episode.
     assert flat['action'] == flat['observation.state'] == state_names()[1:6]
+
+
+def test_release_cut_ends_after_the_place_and_keeps_grasp_free_episodes_whole():
+    from ur5vla.convert import release_cut
+    #          approach      grasp+carry          release ... return home
+    g = np.r_[np.zeros(10), np.full(20, 0.75), np.zeros(30)]
+    assert release_cut(g, fps=15, after_s=0.0) == 30            # first open frame after the grasp
+    assert release_cut(g, fps=15, after_s=1.0) == 45            # + 15 frames
+    assert release_cut(np.zeros(40), fps=15, after_s=0.5) == 40   # never grasped: whole
+    assert release_cut(np.r_[np.zeros(5), np.full(10, 0.8)], 15, 0.5) == 15   # never released: whole
+    assert release_cut(np.r_[np.full(3, np.nan), np.zeros(5), np.ones(4), np.zeros(9)], 15, 0.0) == 12

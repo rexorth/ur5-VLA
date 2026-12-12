@@ -10,6 +10,8 @@ from ur5vla import config as config_mod
 from ur5vla.cameras import build_cameras
 from ur5vla.cameras.base import ThreadedCamera
 from ur5vla.control import ControlLoop, Mode
+from ur5vla.control.loop import SOFT_VIOLATIONS, UNSENDABLE
+from ur5vla.control.safety import Violation
 from ur5vla.policy import build_backend
 from ur5vla.policy.base import PolicyBackend
 from ur5vla.recording import CAMERAS, CHUNKS, EVENTS, TICKS, EpisodeRecorder, read_index, read_jsonl
@@ -21,7 +23,7 @@ SINE = {'backend': 'replay', 'action_hz': 15, 'chunk_len': 15, 'latency_s': 0.05
 
 
 def run(tmp_path, cameras_cfg, policy, *, name='ep', seconds=1.5, cameras=None, gripper=None, arm=None,
-        ft=None, **cfg_over):
+        ft=None, compliance=None, on_violation='stop', **cfg_over):
     raw = {'robot': {'dry_run': True}, 'cameras': cameras_cfg,
            'policy': policy if isinstance(policy, dict) else {}, **cfg_over}
     cfg = config_mod.parse(raw)
@@ -31,7 +33,12 @@ def run(tmp_path, cameras_cfg, policy, *, name='ep', seconds=1.5, cameras=None, 
     try:
         arm = arm or SimArm(cfg.robot)
         backend = policy if isinstance(policy, PolicyBackend) else build_backend(cfg.policy)
-        loop = ControlLoop(cfg, arm, gripper or NoGripper(), cams, backend, backend.connect(), ft)
+        comp = None
+        if compliance is not None:
+            from ur5vla.control.compliance import AdmittanceController
+            comp = AdmittanceController(compliance, cfg.safety.tcp_offset_m)
+        loop = ControlLoop(cfg, arm, gripper or NoGripper(), cams, backend, backend.connect(), ft,
+                           compliance=comp, on_violation=on_violation)
         loop.warmup('test')
         rec = EpisodeRecorder(tmp_path / name, cams, cfg.logging)
         rec.start({'test': True})
@@ -150,12 +157,79 @@ class SlowAfterFirst(PolicyBackend):
 
 
 def test_watchdog_holds_then_resumes(tmp_path):
-    result, ep, _ = run(tmp_path, {}, SlowAfterFirst(), seconds=2.8)
+    result, ep, _ = run(tmp_path, {}, SlowAfterFirst(), seconds=4.2)
     hold = [e for e in read_jsonl(ep / EVENTS) if e['kind'] == 'hold']
     assert hold and hold[0]['reason'] == 'watchdog'
-    assert 0.6 < hold[0]['t'] - read_jsonl(ep / CHUNKS)[0]['t_received'] < 0.9
-    assert 'resume' in events(ep)
+    chunks = read_jsonl(ep / CHUNKS)
+    assert 0.6 < hold[0]['t'] - chunks[0]['t_received'] < 0.9
+    assert chunks[1]['refused'] == 'reset'
+    assert chunks[2]['accepted'] and 'resume' in events(ep)
     assert result.end_reason == 'timeout'
+
+
+class BlockingCamera(ThreadedCamera):
+    def __init__(self, name):
+        super().__init__(name)
+        self._seq, self.armed = 0, False
+
+    def _open(self):
+        pass
+
+    def _grab(self):
+        time.sleep(1 / 30)
+        self._seq += 1
+        return Frame(np.zeros((48, 64, 3), np.uint8), None, time.monotonic(), self._seq)
+
+    def _close(self):
+        pass
+
+    def latest(self):
+        if self.armed and threading.current_thread().name == 'infer':
+            self.armed = False
+            time.sleep(0.6)
+        return super().latest()
+
+
+class ChainBackend(PolicyBackend):
+    def __init__(self, camera=None):
+        self.camera = camera
+        self.reset()
+
+    def connect(self):
+        return PolicyInfo('chain', 4, 0.1, [] if self.camera is None else ['base'])
+
+    def reset(self):
+        self.n, self.q = 0, None
+
+    def infer(self, obs):
+        self.n += 1
+        if self.n == 8:
+            if self.camera is None:
+                time.sleep(0.6)
+            else:
+                self.camera.armed = True
+        if self.q is None or obs.held:
+            self.q = obs.q.copy()
+        q_from = self.q.copy()
+        self.q[5] += 0.15 if (self.n // 5) % 2 == 0 else -0.15
+        return ActionChunk(np.stack([q_from, self.q, self.q, self.q]), np.zeros(4), 0.1, time.monotonic(),
+                           {'held': obs.held})
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize('slow', ['inference', 'observation'])
+def test_a_chunk_from_before_a_hold_never_resumes_the_arm(tmp_path, slow):
+    camera = BlockingCamera('base') if slow == 'observation' else None
+    result, ep, _ = run(tmp_path, {'base': {'type': 'synthetic'}} if camera else {}, ChainBackend(camera),
+                        seconds=2.5, cameras={'base': camera} if camera else None,
+                        control={'crossfade_steps': 0})
+    assert result.end_reason == 'timeout' and result.holds == 1
+    chunks = read_jsonl(ep / CHUNKS)
+    refused = [i for i, c in enumerate(chunks) if not c['accepted']]
+    assert len(refused) == 1 and chunks[refused[0]]['refused'] == 'reset'
+    assert chunks[refused[0] + 1]['info']['held']
 
 
 class HangsOnThirdCall(PolicyBackend):
@@ -227,3 +301,186 @@ def test_watchdog_hard_cap_still_applies(tmp_path):
     result, ep, _ = run(tmp_path, {}, LONG_CHUNKS, seconds=4.0, safety={'watchdog_max_s': 1.0})
     kinds = events(ep)
     assert 'timing_warning' in kinds and result.holds >= 1
+
+
+class SteadyFT:
+    """An F/T sensor that always reports the same wrench: a steady contact force to yield to."""
+    def __init__(self, wrench):
+        self._w = np.asarray(wrench, dtype=float)
+
+    def connect(self):
+        pass
+
+    def close(self):
+        pass
+
+    def wrench(self):
+        return self._w.copy()
+
+    def fault(self):
+        return None
+
+    def rated_range(self):
+        return np.array([200.0, 200.0, 200.0, 10.0, 10.0, 10.0])
+
+
+class HoldBackend(PolicyBackend):
+    """Commands a fixed joint target (the first pose it sees): rigidly the arm holds still, so any
+    motion of the command is the compliance spring."""
+    def __init__(self):
+        self.q0 = None
+
+    def connect(self):
+        return PolicyInfo('hold', 10, 0.1, [])
+
+    def infer(self, obs):
+        if self.q0 is None:
+            self.q0 = obs.q.copy()
+        return ActionChunk(np.tile(self.q0, (10, 1)), np.zeros(10), 0.1, obs.t)
+
+    def reset(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_compliance_yields_the_command_to_a_steady_force(tmp_path):
+    """With an admittance controller the policy's target is a reference the arm springs off under
+    force -- the same spring teleop/demos use -- instead of tracking it rigidly."""
+    from ur5vla.config import ComplianceConfig
+    from ur5vla.robot.kinematics import fk
+    force = [0.0, 0.0, -20.0, 0.0, 0.0, 0.0]        # 20 N on the flange, under ft_limit_n (30 N)
+
+    def sent(ticks):
+        m = ~np.isnan(ticks['q_cmd'][:, 0])
+        return ticks['q_cmd'][m], ticks['q_ref'][m]
+
+    # Rigid: the held command never moves, and the reference equals the command (no spring).
+    rigid, ep_r, _ = run(tmp_path, {}, HoldBackend(), name='rigid', ft=SteadyFT(force))
+    cmd_r, ref_r = sent(np.load(ep_r / TICKS))
+    assert rigid.end_reason == 'timeout', rigid
+    assert np.abs(cmd_r - cmd_r[0]).max() < 1e-9
+    assert np.array_equal(cmd_r, ref_r)                             # q_cmd == q_ref: spring offset is zero
+
+    # Compliant: the same force springs the command off the held pose and settles there.
+    comp, ep_c, _ = run(tmp_path, {}, HoldBackend(), name='compliant', ft=SteadyFT(force),
+                        compliance=ComplianceConfig(enabled=True))
+    cmd_c, ref_c = sent(np.load(ep_c / TICKS))
+    assert comp.end_reason == 'timeout', comp
+    assert np.abs(cmd_c[-1] - cmd_c[0]).max() > 1e-3                 # the spring moved the command
+    yielded = np.linalg.norm(fk(cmd_c[-1])[:3, 3] - fk(cmd_c[0])[:3, 3])
+    assert 0.002 < yielded < 0.02                   # ~ |F_deadbanded| / stiffness = 15 N / 2000 N/m
+    # q_ref is recorded, holds the policy's reference (never moved), and q_cmd - q_ref is the yield:
+    # exactly what a future Option-2 conversion needs to recover the reference.
+    assert np.abs(ref_c - ref_c[0]).max() < 1e-9                    # the reference is the held target
+    assert np.abs(cmd_c[-1] - ref_c[-1]).max() > 1e-3              # offset = q_cmd - q_ref is nonzero
+
+
+# --- run --on-violation: relaxing our own soft safety limits in an eval run ---
+
+def _loop(on_violation):
+    cfg = config_mod.parse({'robot': {'dry_run': True}, 'cameras': {}, 'policy': {}})
+    backend = HoldBackend()
+    return ControlLoop(cfg, SimArm(cfg.robot), NoGripper(), {}, backend, backend.connect(),
+                       on_violation=on_violation)
+
+
+def test_on_violation_rejects_an_unknown_mode():
+    with pytest.raises(ValueError):
+        _loop('bogus')
+
+
+def test_relax_classifies_every_violation_by_mode():
+    stop, pause, ignore = _loop('stop'), _loop('pause'), _loop('ignore')
+    # Hard stops are never soft, so they end the episode in EVERY mode -- including 'ignore'.
+    for reason in ('estop', 'robot_stopped', 'robot_link', 'robot_data', 'gripper', 'ft_sensor'):
+        v = Violation(reason)
+        assert reason not in SOFT_VIOLATIONS
+        assert stop._relax(v) == pause._relax(v) == ignore._relax(v) == 'stop'
+    # Our own sendable soft limits: 'stop' ends, 'pause' holds, 'ignore' drives on.
+    for reason in ('force', 'torque', 'torque_estimate', 'joint_limit', 'step', 'tcp_speed',
+                   'workspace', 'tracking'):
+        v = Violation(reason)
+        assert stop._relax(v) == 'stop'
+        assert pause._relax(v) == 'hold'
+        assert ignore._relax(v) == 'drive'
+    # A NaN/inf target can never be sent: 'ignore' holds it rather than driving on it.
+    nan = Violation('invalid_target')
+    assert 'invalid_target' in UNSENDABLE
+    assert (stop._relax(nan), pause._relax(nan), ignore._relax(nan)) == ('stop', 'hold', 'hold')
+
+
+def test_jump_pause_keeps_the_episode_running(tmp_path):
+    # The 0.3 rad step that ends the episode by default (test_jump_...) now only pauses the arm.
+    result, ep, arm = run(tmp_path, {}, JumpBackend(), control={'crossfade_steps': 0},
+                          on_violation='pause', seconds=1.0)
+    assert result.end_reason == 'timeout'           # no longer 'safety'
+    assert arm.n_servo == 0                          # the out-of-limit command is still never sent
+    assert 'violation_relaxed' in events(ep)
+
+
+def test_jump_ignore_sends_the_command_anyway(tmp_path):
+    result, ep, arm = run(tmp_path, {}, JumpBackend(), control={'crossfade_steps': 0},
+                          on_violation='ignore', seconds=1.0)
+    assert result.end_reason == 'timeout'
+    assert arm.n_servo > 0                            # driven through our step limit
+    assert np.ptp(np.load(ep / TICKS)['q'][:, 0]) > 0.05      # joint 0 actually jumped
+    assert 'violation_relaxed' in events(ep)
+
+
+class CallLogArm(SimArm):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.calls = []
+
+    def servo_j(self, q):
+        super().servo_j(q)
+        self.calls.append('servo_j')
+
+    def servo_stop(self):
+        self.calls.append('servo_stop')
+        return super().servo_stop()
+
+
+class FailingGripper(NoGripper):
+    def command(self, g):
+        raise RuntimeError('gripper command failed')
+
+
+def test_gripper_failure_after_servoj_still_ends_in_servostop(tmp_path):
+    arm = CallLogArm(config_mod.parse({'robot': {'dry_run': True}, 'cameras': {}, 'policy': {}}).robot)
+    result, _, _ = run(tmp_path, {}, HoldBackend(), gripper=FailingGripper(), arm=arm)
+    assert result.end_reason == 'error', result
+    assert 'servo_j' in arm.calls and arm.calls[-1] == 'servo_stop', arm.calls
+
+
+class NanGripperBackend(HoldBackend):
+    def infer(self, obs):
+        chunk = super().infer(obs)
+        chunk.gripper[2] = np.nan
+        return chunk
+
+
+class LogGripper(NoGripper):
+    def __init__(self):
+        self.commands = []
+
+    def command(self, g):
+        self.commands.append(g)
+
+
+def test_nan_gripper_target_stops_the_episode_before_reaching_the_gripper(tmp_path):
+    gripper = LogGripper()
+    result, _, _ = run(tmp_path, {}, NanGripperBackend(), gripper=gripper)
+    assert result.end_reason == 'safety' and result.detail['violation'] == 'invalid_target', result
+    assert gripper.commands and np.all(np.isfinite(gripper.commands)), gripper.commands
+
+
+def test_nan_gripper_target_ignore_holds_and_keeps_running(tmp_path):
+    gripper = LogGripper()
+    result, ep, _ = run(tmp_path, {}, NanGripperBackend(), gripper=gripper, on_violation='ignore',
+                        seconds=1.0)
+    assert result.end_reason == 'timeout', result
+    assert gripper.commands and np.all(np.isfinite(gripper.commands)), gripper.commands
+    assert 'violation' in [e['reason'] for e in read_jsonl(ep / EVENTS) if e['kind'] == 'hold']

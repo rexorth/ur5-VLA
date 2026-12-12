@@ -67,6 +67,17 @@ def rpy_to_quat(rpy_rad):
     return out
 
 
+def apply_camera(cam, view) -> None:
+    """Point a MuJoCo free camera (viewer.cam or a MjvCamera) at a saved config.CameraView; a None
+    view leaves the camera as it is (its default framing)."""
+    if view is None:
+        return
+    cam.azimuth = view.azimuth
+    cam.elevation = view.elevation
+    cam.distance = view.distance
+    cam.lookat[:] = view.lookat
+
+
 def resolve(model, obj: int, names) -> list[int]:
     import mujoco
 
@@ -145,6 +156,8 @@ def main() -> int:
     except Exception as exc:
         raise SystemExit(f"{scene}: MuJoCo could not load it: {exc}") from None
     data = mujoco.MjData(model)
+    if cfg.sim.fovy is not None:
+        model.vis.global_.fovy = cfg.sim.fovy      # match the real camera's vertical FOV (sim.fovy)
 
     arm_q = np.array([model.jnt_qposadr[i] for i in resolve(model, mujoco.mjtObj.mjOBJ_JOINT, UR_JOINTS)])
     arm_act = np.array(resolve(model, mujoco.mjtObj.mjOBJ_ACTUATOR, UR_ACTUATORS))
@@ -201,12 +214,20 @@ def main() -> int:
     last_print = 0.0
     try:
         with mujoco.viewer.launch_passive(model, data) as viewer:
+            # Start from the saved viewpoint (sim.camera) if there is one, else MuJoCo's default.
+            mujoco.mjv_defaultFreeCamera(model, viewer.cam)
+            apply_camera(viewer.cam, cfg.sim.camera)
             while viewer.is_running():
                 tick = time.monotonic()
                 r = leader.read()
                 if r.q is not None:
-                    q = np.clip(fold_near(r.q, data.qpos[arm_q]), arm_lo, arm_hi)
-                    data.ctrl[arm_act] = q
+                    # Fold into the joint ranges (not clip): clipping the elbow to its +/-180 deg
+                    # limit would show a different, broken pose than the leader's (a leader reading
+                    # of 259 deg must land at -101 deg, the same angle, not be clipped to 180 deg).
+                    q = fold_near(r.q, data.qpos[arm_q])
+                    q = np.where(q < arm_lo, q + TURN * np.ceil((arm_lo - q) / TURN), q)
+                    q = np.where(q > arm_hi, q - TURN * np.ceil((q - arm_hi) / TURN), q)
+                    data.ctrl[arm_act] = np.clip(q, arm_lo, arm_hi)
                     if r.gripper is not None and grip_act >= 0:
                         lo, hi = model.actuator_ctrlrange[grip_act]
                         data.ctrl[grip_act] = lo + np.clip(r.gripper, 0.0, 1.0) * (hi - lo)

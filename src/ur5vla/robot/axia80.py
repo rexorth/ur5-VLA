@@ -40,6 +40,19 @@ _RECORD = struct.Struct('>III6i')               # rdt_seq, ft_seq, status, Fx..T
 STATUS_ERRORS = {0: 'temperature out of range', 1: 'supply voltage out of range', 2: 'broken gage',
                  5: 'other error', 27: 'gage out of range', 28: 'simulated error',
                  29: 'calibration checksum error', 30: 'F/T out of range', 31: 'error'}
+# Out-of-range (saturation) bits. These are NOT treated as a fatal fault: a reading over the rated
+# range is handled by the force/torque limits (the clipped reading trips them) and, for torque, by
+# the ft_limit_nm_estimate fallback. Removing them from fault() is what lets that fallback keep
+# moving past the Axia's torque range instead of pausing on a sensor fault.
+OVERLOAD_BITS = frozenset({27, 30})
+# Bit 31 is the status word's summary "error" flag: the sensor sets it alongside the SPECIFIC bit
+# for any condition (the manual's example 0xC0000000 is "F/T out of range" + "error"), so every
+# saturation sets it together with 27/30. It carries nothing the specific bits don't -- so counting
+# it as a fault made saturation report "sensor reports error" and end the episode (or wedge teleop
+# in a pause) even though the overload bits were being handled. Exclude it too; a genuine fault
+# still trips its own specific bit (temperature, voltage, broken gage, ...), which is reported.
+SUMMARY_BITS = frozenset({31})
+IGNORED_STATUS_BITS = OVERLOAD_BITS | SUMMARY_BITS
 FORCE_UNITS_N, TORQUE_UNITS_NM = ('n', '2'), ('nm', 'n-m', 'n·m', '3')   # XML text, or the unit code
 RESTART_AFTER_S = 1.0           # silent this long: ask for the stream again (a power or cable blip)
 # A tare needs a steady load: over its window, no 20 ms mean may stray further than this from
@@ -84,6 +97,13 @@ class AxiaFTSensor(FTSensor):
         self._sum = np.zeros(6)
         self._n = 0
         self._last: np.ndarray | None = None    # the last mean handed out
+        # Window extremes (window_range): readings are averaged into bins of cfg.peak_bin_s, in
+        # sequence order, and the per-axis min and max of the bins kept until wrench() closes the
+        # window. _part holds a bin still filling.
+        self._part = np.zeros((0, 6))
+        self._wmin = np.full(6, np.inf)
+        self._wmax = np.full(6, -np.inf)
+        self._range_last: tuple[np.ndarray, np.ndarray] | None = None
         self._status = 0                # status bits seen since fault() last looked
         self._t_data = -np.inf          # when the last packet arrived
         self._rate = 0.0                # samples per second, measured
@@ -136,7 +156,42 @@ class AxiaFTSensor(FTSensor):
             if self._n:
                 self._last = self._sum / self._n
                 self._sum, self._n = np.zeros(6), 0
+                if np.all(np.isfinite(self._wmin)):
+                    self._range_last = (self._wmin.copy(), self._wmax.copy())
+                else:                   # no bin completed in this window: its mean is all there is
+                    self._range_last = (self._last.copy(), self._last.copy())
+                self._wmin, self._wmax = np.full(6, np.inf), np.full(6, -np.inf)
             return None if self._last is None else self._last.copy()
+
+    def wrench_last(self) -> np.ndarray | None:
+        with self._lock:
+            return None if self._last is None else self._last.copy()
+
+    def window_range(self) -> tuple[np.ndarray, np.ndarray] | None:
+        with self._lock:
+            r = self._range_last
+            return None if r is None else (r[0].copy(), r[1].copy())
+
+    def _bin_size(self) -> int:
+        """Readings per peak bin, from the measured rate (1 until a rate is known)."""
+        return max(1, round(self._rate * self.cfg.peak_bin_s)) if self._rate > 0 else 1
+
+    def _ingest(self, values: np.ndarray, status: int) -> None:
+        """Readings (n, 6) in N and N·m, in sequence order, and their status bits: into the running
+        mean, and averaged into peak bins whose per-axis extremes the window keeps."""
+        with self._lock:
+            self._sum += values.sum(axis=0)
+            self._n += len(values)
+            k = self._bin_size()
+            part = np.concatenate([self._part, values]) if len(self._part) else values
+            n_bins = len(part) // k
+            if n_bins:
+                bins = part[:n_bins * k].reshape(n_bins, k, 6).mean(axis=1)
+                self._wmin = np.minimum(self._wmin, bins.min(axis=0))
+                self._wmax = np.maximum(self._wmax, bins.max(axis=0))
+            self._part = part[n_bins * k:]
+            self._status |= status
+            self._t_data = time.monotonic()
 
     def fault(self) -> str | None:
         if self._error is not None:
@@ -147,13 +202,19 @@ class AxiaFTSensor(FTSensor):
                     f'from it, such as Axia80Monitor?)')
         with self._lock:
             status, self._status = self._status, 0
-        errors = status_errors(status)
+        # Out-of-range (saturation) is not a fatal fault: the force/torque limits catch the clipped
+        # reading, and the torque fallback (ft_limit_nm_estimate) handles the torque axes. The
+        # summary "error" bit (31), which the sensor sets alongside those, is ignored with them so a
+        # saturation does not read as a fault; a real fault still trips its own specific bit.
+        errors = [name for bit, name in STATUS_ERRORS.items()
+                  if bit not in IGNORED_STATUS_BITS and status & (1 << bit)]
         return f"sensor reports {', '.join(errors)}" if errors else None
 
     def status_text(self) -> str:
         w = self._last
+        tared = 'tared' if self._offset is not None and np.any(self._offset) else 'not tared'
         reading = '' if w is None else (f'|F| {np.linalg.norm(w[:3]):.1f} N, '
-                                        f'|T| {np.linalg.norm(w[3:]):.2f} N·m (not tared), ')
+                                        f'|T| {np.linalg.norm(w[3:]):.2f} N·m ({tared}), ')
         return (f'F/T sensor {self.cfg.host}: {reading}{self._rate:.0f} samples/s, '
                 f'{self.dropped} dropped')
 
@@ -196,6 +257,9 @@ class AxiaFTSensor(FTSensor):
 
     def info(self) -> FTInfo:
         return FTInfo(self._rate, self.dropped, self._range, self._offset, self._t_tared)
+
+    def rated_range(self) -> np.ndarray | None:
+        return None if self._range is None else self._range.copy()
 
     def zero(self) -> np.ndarray | None:
         """Its `setbias`, read now (another program may have changed it, or a power cycle cleared it)."""
@@ -271,11 +335,7 @@ class AxiaFTSensor(FTSensor):
                         self.dropped += gap
                 prev_seq = seq
                 status |= st
-            with self._lock:
-                self._sum += counts.sum(axis=0) * self._scale
-                self._n += len(records)
-                self._status |= status
-                self._t_data = time.monotonic()
+            self._ingest(counts * self._scale, status)
             n_rate += len(records)
             if self._t_data - t_rate >= 1.0:
                 self._rate, t_rate, n_rate = n_rate / (self._t_data - t_rate), self._t_data, 0

@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# ur5v: drive ur5vla for verification with NO path to the arm, the F/T sensor, the gripper, the
+# robot LAN or any camera. Every command runs inside `unshare -rn` (a network namespace holding only
+# loopback), and every ur5vla call must load a config with robot.dry_run on and only synthetic cameras.
+#
+#   ur5v doctor                          is this checkout worth driving? (read-only)
+#   ur5v new <name>                      make an evidence dir + dry-run configs; prints its path
+#   ur5v ur5vla <E> [--lerobot] [--timeout S] -- <ur5vla args...>
+#                                        run one ur5vla command (allowlisted), logged into <E>/logs
+#   ur5v exec <E> [--lerobot] [--timeout S] [--label L] -- <command...>
+#                                        run any other command (door_offline.py, pytest) the same way;
+#                                        a leading `python` means the venv's python
+#   ur5v cleanup <E>                     stop anything still running from <E>; evidence stays
+set -euo pipefail
+
+REPO=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --show-toplevel)
+cd "$REPO"
+VENV=.venv
+ALLOWED='state gripper io policy-check run prepare move to-lerobot'
+# The door inputs that live outside this repo (bring-up step 1 in docs/door-policy.md).
+RS=$(dirname "$REPO")/robosimstudio-abhay
+DOOR_TICKS=$RS/examples/live/twins/printer_door/ref/ticks_ep008.npz
+DOOR_FRAMES=/data/ur5VLA-data/20261106-031031_demo/ep_008/cameras
+
+die() { echo "ur5v: $*" >&2; exit 2; }
+
+live_cell_pids() {
+  # Real cell processes: a process whose program IS ur5vla or collect_loop (not a shell that merely
+  # mentions them), and not one ur5v started (ours carry runs/verify/ in argv).
+  pgrep -af '^(\S*/)?(python[0-9.]*\s+)?\S*bin/ur5vla(\s|$)|^(\S*/)?(ba)?sh\s+\S*collect_loop|^\S*collect_loop' \
+    | grep -v 'runs/verify/' || true
+}
+
+in_ns() {   # in_ns <log> <timeout> <cmd...>: run in a no-network namespace, tee to <log>
+  local log=$1 t=$2; shift 2
+  local q; q=$(printf '%q ' "$@")
+  echo "\$ $*" | tee -a "$log"
+  set +e
+  timeout --kill-after=10 "$t" unshare -rn sh -c "ip link set lo up 2>/dev/null; cd $(printf %q "$REPO"); exec $q" 2>&1 | tee -a "$log"
+  local rc=${PIPESTATUS[0]}
+  set -e
+  echo "[exit $rc]" | tee -a "$log"
+  return "$rc"
+}
+
+next_log() {  # next_log <E> <label>
+  mkdir -p "$1/logs"
+  local n; n=$(find "$1/logs" -name '*.log' | wc -l)
+  printf '%s/logs/%02d-%s.log' "$1" "$((n + 1))" "$2"
+}
+
+check_evidence_dir() {
+  [ -n "${1:-}" ] || die "give the evidence dir from 'ur5v new'"
+  case $(readlink -f "$1") in "$REPO"/runs/verify/*) ;; *) die "$1 is not under runs/verify/";; esac
+  [ -d "$1" ] || die "no such evidence dir: $1"
+}
+
+guard_config() {  # guard_config <venv> <ur5vla args...>: refuse anything that is not a pure dry run
+  local venv=$1; shift
+  "$venv/bin/python" - "$@" <<'PY'
+import sys
+from ur5vla import config as C
+args = sys.argv[1:]
+def opt(*names):
+    for i, a in enumerate(args):
+        if a in names and i + 1 < len(args):
+            return args[i + 1]
+cfg_path = opt('-c', '--config')
+if cfg_path is None:
+    sys.exit('ur5v: give -c <evidence dir>/dry.yaml (or door_dry.yaml): the default config is the real cell')
+cfg = C.load(cfg_path, opt('-p', '--policy'))
+bad = []
+if not (cfg.robot.dry_run or '--dry-run' in args):
+    bad.append('robot.dry_run is off')
+for name, cam in cfg.cameras.items():
+    if cam.get('type') != 'synthetic':
+        bad.append(f'camera {name!r} is {cam.get("type")!r}, not synthetic')
+if bad:
+    sys.exit('ur5v: refusing, this would reach real hardware: ' + '; '.join(bad))
+PY
+}
+
+cmd=${1:-help}; shift || true
+case $cmd in
+doctor)
+  ok=1
+  echo "repo     $REPO @ $(git rev-parse --short HEAD) ($(git status --porcelain | wc -l) uncommitted paths)"
+  pids=$(live_cell_pids)
+  if [ -n "$pids" ]; then
+    echo "LIVE     a real cell process is running -- do not verify now (its 125 Hz loop shares this CPU):"
+    echo "$pids" | sed 's/^/           /'; ok=0
+  else echo "live     no ur5vla / collect_loop running"; fi
+  if routes=$(unshare -rn sh -c 'ip link set lo up; ip route' 2>&1) && [ -z "$routes" ]; then
+    echo "netns    unshare -rn works; the namespace has no route (the robot LAN is unreachable)"
+  else echo "netns    BROKEN: unshare -rn failed or has a route: $routes"; ok=0; fi
+  for v in .venv .venv-lerobot; do
+    if "$v/bin/ur5vla" -h >/dev/null 2>&1; then echo "venv     $v ok"; else echo "venv     $v BROKEN"; ok=0; fi
+  done
+  if .venv/bin/python -c "
+from ur5vla import config as C; c = C.load('configs/dry_run.yaml')
+assert c.robot.dry_run and all(v.get('type') == 'synthetic' for v in c.cameras.values())" 2>/dev/null
+  then echo "dry_run  configs/dry_run.yaml: dry_run on, synthetic cameras"
+  else echo "dry_run  configs/dry_run.yaml is not a pure dry run any more"; ok=0; fi
+  read -r rt ck < <(.venv/bin/python -c "
+import yaml; p = yaml.safe_load(open('configs/policy/door_rl.yaml')); print(p['runtime'], p['checkpoint'])")
+  for f in "$rt" "$ck" "$DOOR_TICKS" "$DOOR_FRAMES/wrist/rgb" "$DOOR_FRAMES/base/rgb"; do
+    if [ -e "$f" ]; then echo "door     have $f"; else echo "door     MISSING $f (the door journeys can't run)"; fi
+  done
+  [ $ok = 1 ] && echo "OK: worth driving" || { echo "NOT OK"; exit 1; }
+  ;;
+new)
+  name=${1:-verify}
+  E=runs/verify/$(date +%Y%m%d-%H%M%S)-$name
+  mkdir -p "$E/logs"
+  A=$REPO/$E
+  # A plain dry run: the simulated arm, gripper and F/T sensor, two synthetic cameras.
+  printf 'include: [%s/configs/dry_run.yaml]\nlogging: {root: %s}\n' "$REPO" "$A" > "$E/dry.yaml"
+  # The door cell, dry: drop door.yaml's real cameras first (a merge would keep their device keys).
+  printf 'include: [%s/configs/door.yaml]\ncameras: {base: null, wrist: null}\n' "$REPO" > "$E/door_nocams.yaml"
+  cat > "$E/door_dry.yaml" <<EOF
+include: [door_nocams.yaml]
+robot: {dry_run: true}
+cameras:
+  base: {type: synthetic, width: 640, height: 480, fps: 30}
+  wrist: {type: synthetic, width: 640, height: 480, fps: 30}
+logging: {root: $A}
+EOF
+  # The door policy with intrinsics (synthetic cameras report none). Policy files have no include.
+  .venv/bin/python - "$E/door_rl_dry.yaml" <<'PY'
+import sys, yaml
+p = yaml.safe_load(open('configs/policy/door_rl.yaml'))
+p['cameras']['wrist']['intrinsics'] = dict(fx=607.3008, fy=607.1533, cx=324.5818, cy=233.7083, width=640, height=480)
+p['cameras']['base']['intrinsics'] = dict(fx=515.33, fy=514.68, cx=308.67, cy=239.0, width=640, height=480)
+yaml.safe_dump(p, open(sys.argv[1], 'w'), sort_keys=False)
+PY
+  git rev-parse HEAD > "$E/git_head.txt"; git status --porcelain > "$E/git_status.txt"
+  echo "$E"
+  ;;
+ur5vla|exec)
+  E=${1:-}; shift || true
+  check_evidence_dir "$E"
+  t=120; label=exec
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do
+    case $1 in
+      --lerobot) VENV=.venv-lerobot;; --timeout) t=$2; shift;; --label) label=$2; shift;;
+      *) die "unknown option $1";;
+    esac
+    shift
+  done
+  [ "${1:-}" = -- ] && shift || die "put -- before the command"
+  [ $# -gt 0 ] || die "no command"
+  [ -z "$(live_cell_pids)" ] || die "a real cell process is running; see 'ur5v doctor'"
+  if [ "$cmd" = ur5vla ]; then
+    sub=$1
+    case " $ALLOWED " in *" $sub "*) ;; *) die "ur5vla $sub is not allowlisted ($ALLOWED): it needs operator devices or the real cell";; esac
+    [ "$sub" = to-lerobot ] || guard_config "$VENV" "$@"
+    in_ns "$(next_log "$E" "$sub")" "$t" "$VENV/bin/ur5vla" "$@"
+  else
+    case $(basename "$1") in ur5vla) die "use 'ur5v ur5vla' for ur5vla commands (it checks the config)";; esac
+    if [ "$1" = python ]; then set -- "$VENV/bin/python" "${@:2}"; fi
+    in_ns "$(next_log "$E" "$label")" "$t" "$@"
+  fi
+  ;;
+cleanup)
+  E=${1:-}; check_evidence_dir "$E"
+  A=$(readlink -f "$E")
+  # Kill only what ur5v launched for this evidence dir: a timeout / unshare / sh -c wrapper or the
+  # venv's python, with the dir in its argv. Not a shell that merely mentions the dir (the caller's).
+  pids=$(pgrep -f -- "^(timeout|unshare|sh -c ip link|\S*/python[0-9.]*) .*($E|$A)" || true)
+  if [ -n "$pids" ]; then echo "stopping: $pids"; kill $pids 2>/dev/null || true; sleep 2; kill -9 $pids 2>/dev/null || true; fi
+  echo "evidence kept in $E:"; find "$E" -maxdepth 2 | sort | sed 's/^/  /'
+  ;;
+*) sed -n '2,15p' "$0"; [ "$cmd" = help ] || exit 2;;
+esac

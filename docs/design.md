@@ -83,7 +83,7 @@ class ActionChunk:
     q_targets: np.ndarray      # (H, 6) absolute joint targets, rad
     gripper: np.ndarray        # (H,)
     dt: float                  # spacing between steps, s
-    t_obs: float               # timestamp of the observation it came from
+    t_start: float             # when step 0 is due: the observation's time, or when made (door)
 
 class PolicyBackend(ABC):
     def connect(self) -> PolicyInfo: ...          # handshake, chunk length, expected cameras
@@ -108,7 +108,7 @@ Two threads share a chunk buffer: an inference thread fetches chunks, and a 125 
 
 1. **Execution thread (125 Hz, 8 ms tick).** Read joint state, F/T and gripper; pop the target for this tick from the buffer; apply safety checks; send `servoJ(q, lookahead=0.1, gain=300)`. Never blocks on network or GPU.
 2. **Inference thread.** When the buffer holds fewer than a set number of steps (start at half a chunk), build an `Observation` from latest frames and state, call `backend.infer()`, then hand the chunk to the buffer.
-3. **Chunk merge.** A new chunk is trimmed by the steps already executed since `t_obs`, then blended into the remainder of the old one over a short window (linear crossfade, \~5 steps). The same merge runs for every backend.
+3. **Chunk merge.** A new chunk is trimmed by the steps already due since `t_start`, then blended into the remainder of the old one over a short window (linear crossfade, \~5 steps). The same merge runs for every backend.
 4. **Policy rate vs robot rate.** If a chunk's `dt` is coarser than 8 ms, targets are linearly interpolated in joint space to the 125 Hz tick.
 
 **Safety layer** (runs in the execution thread, before every command):
