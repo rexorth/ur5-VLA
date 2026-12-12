@@ -20,7 +20,7 @@ import yaml
 from ur5vla import cli, collect, printer_tag
 from ur5vla.perception import tags
 from ur5vla.perception.handeye import HandEye, invert, transform
-from ur5vla.printer_tag import Observation, Registration
+from ur5vla.printer_tag import Observation, RegisteredTag, Registration
 from ur5vla.robot import ik
 from ur5vla.robot.kinematics import fk
 from ur5vla.types import CameraIntrinsics, Frame, RobotState
@@ -55,16 +55,24 @@ def view_poses(centre, n=8):
     return qs
 
 
+def corners_of(T_cam_tag, size_m=0.0362, intr=INTR):
+    """The pixels a tag at T_cam_tag puts its corners at."""
+    px, _ = cv2.projectPoints(tags.TagLayout({0: (0.0, 0.0)}, size_m).corners_3d(0),
+                              cv2.Rodrigues(T_cam_tag[:3, :3])[0], T_cam_tag[:3, 3], intr.matrix, intr.dist)
+    return px.reshape(4, 2)
+
+
 def see(qs, printer, noise_m=0.0, seed=0, tag_ids=(3, 7), T_pt=T_PT):
-    """What the camera would report of each tag from each pose, ignoring whether it is in frame."""
+    """What the camera would report of each tag from each pose (one view each), ignoring whether it is
+    in frame. Noise moves the tag before its corners are projected."""
     rng = np.random.default_rng(seed)
     out = []
-    for q in qs:
+    for view, q in enumerate(qs):
         T_cb = invert(fk(q) @ T_FC)
         for i in tag_ids:
             T = T_cb @ printer @ T_pt[i]
             T = transform(T[:3, :3], T[:3, 3] + (rng.normal(0, noise_m, 3) if noise_m else 0.0))
-            out.append(Observation(q, i, T, 0.3))
+            out.append(Observation(q, i, corners_of(T), INTR, T, 0.3, view))
     return out
 
 
@@ -88,14 +96,15 @@ class TestRoundTrip:
     def test_register_recovers_each_tag_in_the_printer_frame(self, poses):
         reg = register(poses)
         for i, T in T_PT.items():
-            assert np.allclose(reg.T_printer_tag[i], T, atol=1e-9)
-        assert reg.spread_mm < 1e-6 and reg.table_z_m == pytest.approx(TABLE_Z)
+            assert np.allclose(reg.tags[i].T_printer_tag, T, atol=1e-9)
+            assert reg.tags[i].reproj_px < 1e-6 and reg.tags[i].views == len(poses)
+        assert reg.table_z_m == pytest.approx(TABLE_Z)
 
     def test_locate_gives_the_printer_pose_back(self, poses):
         got = printer_tag.locate(see(poses, PRINTER), HANDEYE, register(poses))
         assert errors(got, PRINTER) < (1e-6, 1e-6)
-        assert got.ok and got.tilt_deg < 1e-6 and abs(got.z_offset_mm) < 1e-6
-        assert got.tags == (3, 7)
+        assert got.ok and got.tilt_deg < 1e-6 and abs(got.z_offset_mm) < 1e-6 and got.reproj_px < 1e-6
+        assert got.tags == (3, 7) and got.sightings == 2 * len(poses)
 
     def test_a_moved_printer_is_found_where_it_moved_to(self, poses):
         moved = printer_tag.pose_matrix(0.9435 + 0.03, -0.2238 - 0.02, TABLE_Z, math.radians(173.0 - 5.0))
@@ -119,7 +128,8 @@ class TestRoundTrip:
         reg = register(poses)
         back = Registration.load(reg.save(tmp_path / 'printer_tag' / 'registration.json'))
         assert back.tag_size_m == reg.tag_size_m and back.printer == reg.printer
-        assert all(np.allclose(back.T_printer_tag[i], reg.T_printer_tag[i]) for i in T_PT)
+        assert all(np.allclose(back.tags[i].T_printer_tag, reg.tags[i].T_printer_tag) for i in T_PT)
+        assert back.tags[7].views == reg.tags[7].views
         got = printer_tag.locate(see(poses, PRINTER), HANDEYE, back)
         assert errors(got, PRINTER) < (1e-6, 1e-6)
 
@@ -133,7 +143,8 @@ class TestBadDetections:
     def test_a_tilted_result_is_flagged(self, poses):
         reg = register(poses)
         tilt = transform(ik.rotvec_to_rot([np.deg2rad(6), 0.0, 0.0]), [0, 0, 0])
-        bad = [Observation(o.q, o.tag_id, o.T_cam_tag @ tilt, o.reproj_px) for o in see(poses, PRINTER)]
+        bad = [Observation(o.q, o.tag_id, corners_of(o.T_cam_tag @ tilt), INTR, o.T_cam_tag @ tilt,
+                           o.reproj_px, o.view) for o in see(poses, PRINTER)]
         got = printer_tag.locate(bad, HANDEYE, reg)
         assert not got.ok and got.tilt_deg > printer_tag.MAX_TILT_DEG
         assert any('tilted' in p for p in got.problems)
@@ -142,7 +153,8 @@ class TestBadDetections:
         reg = register(poses)
         high = printer_tag.pose_matrix(PRINTER[0, 3], PRINTER[1, 3], TABLE_Z + 0.03, math.radians(173.0))
         got = printer_tag.locate(see(poses, high), HANDEYE, reg)
-        assert any('table height' in p for p in got.problems)
+        assert not got.ok and got.z_offset_mm == pytest.approx(30.0, abs=1e-3)
+        assert any('height they were registered at' in p for p in got.problems)
 
     def test_one_tag_that_moved_on_the_case_makes_the_estimates_disagree(self, poses):
         reg = register(poses)
@@ -152,7 +164,7 @@ class TestBadDetections:
         assert not got.ok and got.spread_mm > printer_tag.MAX_SPREAD_MM / 2
 
     def test_no_registered_tag_in_view_is_an_error(self, poses):
-        other = Registration({9: np.eye(4)}, 0.0362, TABLE_Z, (0, 0, 0), 0, 0, 1)
+        other = Registration({9: RegisteredTag(np.eye(4), 0.0, 1, 1, 0.0)}, 0.0362, TABLE_Z, (0, 0, 0))
         with pytest.raises(tags.TagError):
             printer_tag.locate(see(poses, PRINTER), HANDEYE, other)
         with pytest.raises(tags.TagError):
@@ -308,8 +320,12 @@ def test_the_command_registers_then_finds_a_moved_printer(monkeypatch, tmp_path,
     world.T_base_printer = printer_tag.pose_matrix(moved[0], moved[1], z, math.radians(moved[2]))
     assert run_tag_printer(monkeypatch, tmp_path, world, ['locate']) == 0, capsys.readouterr()
     gx, gy, gyaw = _printer_line(capsys.readouterr().out)
-    assert abs(gx - moved[0]) < 0.002 and abs(gy - moved[1]) < 0.002
-    assert abs((gyaw - moved[2] + 180) % 360 - 180) < 0.3
+    # 4 mm and 0.5 deg, not 2 mm and 0.3: this move is the worst one found. It lands 0.2 mm, 2.9 mm and
+    # 0.35 deg off (before the level fit: 7.6 mm, 19.5 mm, 1.3 deg, and reported good), and 3.2 mm with
+    # the tag's true pose in place of the registration, so it is the corners detected in this one image
+    # (0.3 px RMS off a level printer at the true pose), not the fit or the registration.
+    assert abs(gx - moved[0]) < 0.004 and abs(gy - moved[1]) < 0.004
+    assert abs((gyaw - moved[2] + 180) % 360 - 180) < 0.5
 
 
 # Printer moves after registration (mm, mm, deg), within the 4 cm and 6 deg the policy trained with.
@@ -342,10 +358,68 @@ def test_the_command_finds_the_printer_after_each_of_several_moves(monkeypatch, 
     assert not any('<--' in f or 'exit' in f for f in found), '\n'.join(found)
 
 
+@needs_runtime
+def test_the_command_says_what_one_square_on_view_cannot_show(monkeypatch, tmp_path, capsys):
+    from ur5vla.policy.door import load_runtime
+    x, y, yaw = _policy_printer()
+    world = TagWorld(printer_tag.pose_matrix(x, y, float(load_runtime(str(RUNTIME)).NOMINAL_ORIGIN[2]),
+                                             math.radians(yaw)))
+    assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0
+    assert 'WARNING: tag 0 was seen from one view, nearly square on' in capsys.readouterr().err
+    assert run_tag_printer(monkeypatch, tmp_path, world, ['locate']) == 0
+    out = capsys.readouterr().out
+    assert 'one tag from one view: nothing independent to check' in out
+    assert 'registered from one view, square on' in out
+
+
+def _q_seeing(point, T_base_cam, swing_deg, axis):
+    """Joints that put the wrist camera at T_base_cam swung `swing_deg` about `axis` (base frame)
+    through `point`, so it still looks at the point."""
+    R = ik.rotvec_to_rot(np.asarray(axis, dtype=float) * math.radians(swing_deg))
+    T_bc = transform(R @ T_base_cam[:3, :3], point + R @ (T_base_cam[:3, 3] - point))
+    T_bf = T_bc @ invert(CLI_HANDEYE.T_flange_cam)
+    q = ik.solve(T_bf[:3, 3], T_bf[:3, :3], CLI_Q, np.zeros(3))
+    assert q is not None
+    return q
+
+
+def test_registering_from_three_views_pins_the_tilt_one_square_on_view_misses():
+    """From one square-on view the registration gets the tag's tilt wrong, and locating from another arm
+    pose inherits it; two more views from 20-25 deg to the side pin it."""
+    world = TagWorld(printer_tag.pose_matrix(0.9273, -0.1937, -0.0173, math.radians(178.26)))
+    # registered with the printer moved from where the tag faces the camera exactly (the moved printer of
+    # test_the_command_registers_then_finds_a_moved_printer): there one frame's solve of the tag is 1.8 deg out
+    world.T_base_printer = printer_tag.pose_matrix(0.9273 + 0.015, -0.1937 - 0.010, -0.0173, math.radians(179.76))
+    T_true, T_bc = world.T_printer_tag, CLI_HANDEYE.base_from_camera(CLI_Q)
+    tag = (world.T_base_printer @ T_true)[:3, 3]
+
+    def seen(*qs):
+        return [o for v, q in enumerate(qs)
+                for o in printer_tag.observe(world.image(q), q, CLI_INTR, CLI_TAG_M, view=v)]
+
+    def tilt_error(reg):
+        R = reg.tags[0].T_printer_tag[:3, :3].T @ T_true[:3, :3]
+        return math.degrees(math.acos(np.clip((np.trace(R) - 1) / 2, -1, 1)))
+
+    one = printer_tag.register(seen(CLI_Q), CLI_HANDEYE, world.T_base_printer, CLI_TAG_M)
+    sides = (_q_seeing(tag, T_bc, 25, [0, 0, 1]), _q_seeing(tag, T_bc, -20, T_bc[:3, 0]))
+    three = printer_tag.register(seen(CLI_Q, *sides), CLI_HANDEYE, world.T_base_printer, CLI_TAG_M)
+    assert one.tags[0].face_on_one_view and tilt_error(one) > 1.0
+    assert not three.tags[0].face_on_one_view and three.tags[0].views == 3 and tilt_error(three) < 0.5
+    elsewhere = seen(_q_seeing(tag, T_bc, 12, [0, 0, 1]))
+    for reg, limit in ((one, None), (three, 2.5)):
+        got = printer_tag.locate(elsewhere, CLI_HANDEYE, reg)
+        mm = math.hypot(got.x - world.T_base_printer[0, 3], got.y - world.T_base_printer[1, 3]) * 1000
+        if limit is None:
+            assert mm > 3.5, 'the one-view registration should show its error from another pose'
+        else:
+            assert mm < limit, f'{mm:.1f} mm'
+
+
 def test_the_command_says_so_when_no_tag_is_seen(monkeypatch, tmp_path, capsys):
     world = TagWorld(printer_tag.pose_matrix(0.9, -0.2, 0.0, math.pi))
-    reg = printer_tag.register([Observation(CLI_Q, 0, invert(CLI_HANDEYE.base_from_camera(CLI_Q)) @ world.T_base_printer
-                                @ world.T_printer_tag, 0.1)], CLI_HANDEYE, world.T_base_printer, CLI_TAG_M)
+    reg = printer_tag.register(printer_tag.observe(world.image(CLI_Q), CLI_Q, CLI_INTR, CLI_TAG_M), CLI_HANDEYE,
+                               world.T_base_printer, CLI_TAG_M)
     reg.save(tmp_path / 'runs' / 'printer_tag' / 'registration.json')
     world.blank = True
     assert run_tag_printer(monkeypatch, tmp_path, world, ['locate']) == 1

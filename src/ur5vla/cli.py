@@ -2970,7 +2970,7 @@ def _tag_observations(cfg, arm, cam, intr, size_m: float, ids, frames: int, view
                 continue
             last = frame.seq
             seen += 1
-            taken += printer_tag.observe(frame.rgb, arm.read_state().q, intr, size_m, ids)
+            taken += printer_tag.observe(frame.rgb, arm.read_state().q, intr, size_m, ids, view)
         print(f'view {view + 1}: {seen} frames, {len(taken)} tag sightings so far')
     return taken
 
@@ -3013,7 +3013,7 @@ def cmd_tag_printer(args) -> int:
         size_m = args.tag_size
     else:
         reg = printer_tag.Registration.load(reg_path)
-        ids, size_m = set(reg.T_printer_tag), reg.tag_size_m
+        ids, size_m = set(reg.tags), reg.tag_size_m
     handeye = HandEye.load(args.handeye)
     cameras = _start_cameras(cfg, [args.camera])
     arm = make_arm(cfg.robot)
@@ -3035,20 +3035,41 @@ def cmd_tag_printer(args) -> int:
     if registering:
         reg = printer_tag.register(obs, handeye, printer_tag.pose_matrix(*truth), size_m)
         print(f'registered against {source}: printer x {truth[0]:.4f} y {truth[1]:.4f} yaw '
-              f'{math.degrees(truth[3]):.2f} deg\nsightings agree on each tag to {reg.spread_mm:.1f} mm, '
-              f'{reg.spread_deg:.2f} deg RMS')
-        if reg.spread_mm > printer_tag.MAX_SPREAD_MM or reg.spread_deg > printer_tag.MAX_SPREAD_DEG:
-            print(f'NOT saved: the sightings disagree (limits {printer_tag.MAX_SPREAD_MM:.0f} mm, '
-                  f'{printer_tag.MAX_SPREAD_DEG:.1f} deg). Use more views from different angles, '
-                  f'a larger tag, or hold still.', file=sys.stderr)
+              f'{math.degrees(truth[3]):.2f} deg')
+        for i, t in reg.tags.items():
+            print(f'tag {i}: {t.frames} frames from {t.views} view(s), one pose fits their corners to '
+                  f'{t.reproj_px:.2f} px RMS; seen at most {t.view_angle_deg:.0f} deg off square on')
+            if t.face_on_one_view:
+                print(f'WARNING: tag {i} was seen from one view, nearly square on, so its tilt in the printer '
+                      f'frame is poorly determined. Locate is then right from this same arm pose for small '
+                      f'moves of the printer, but can be several millimetres off from other poses or after '
+                      f'big moves. Register again with --views 3: this pose and two that look at the tag '
+                      f'20-30 deg from either side.', file=sys.stderr)
+        bad = [i for i, t in reg.tags.items() if t.reproj_px > printer_tag.MAX_FIT_PX]
+        if bad:
+            print(f'NOT saved: no one pose of tag(s) {bad} fits all their corners (over '
+                  f'{printer_tag.MAX_FIT_PX:.1f} px RMS): the printer, the tag or the arm moved during a view, '
+                  f'or the views disagree because the hand-eye is off.', file=sys.stderr)
             return 1
         print(f'saved {reg.save(reg_path)}')
         return 0
     got = printer_tag.locate(obs, handeye, reg)
-    print(f'from tag(s) {list(got.tags)}, {got.estimates} estimates: x {got.x:.4f} y {got.y:.4f} '
-          f'yaw {got.yaw_deg:.2f} deg\nframe tilt {got.tilt_deg:.2f} deg, z {got.z:.4f} m '
-          f'({got.z_offset_mm:+.1f} mm from registration), spread {got.spread_mm:.1f} mm / '
-          f'{got.spread_deg:.2f} deg RMS')
+    print(f'from tag(s) {list(got.tags)}: x {got.x:.4f} y {got.y:.4f} yaw {got.yaw_deg:.2f} deg, the level '
+          f'printer that best fits the corners ({got.reproj_px:.2f} px RMS)\nthe tags solved freely tilt '
+          f'the frame {got.tilt_deg:.2f} deg; the tags are {got.z_offset_mm:+.1f} mm from the height they '
+          f'were registered at')
+    if got.spread_mm is None:
+        print('one tag from one view: nothing independent to check x, y and yaw against (the frames of one '
+              'view repeat its error, so their agreement shows nothing). A second tag or --views 2-3 '
+              'gives a check.')
+    else:
+        print(f'{got.sightings} independent sightings (each tag from each view) agree to '
+              f'{got.spread_mm:.1f} mm, {got.spread_deg:.2f} deg RMS; errors they share (hand-eye, tag '
+              f'size, registration) do not show in that')
+    once = [i for i in got.tags if reg.tags[i].face_on_one_view]
+    if once:
+        print(f'tag(s) {once} registered from one view, square on: right only from the arm pose they were '
+              f'registered from')
     now = (cfg.policy or {}).get('printer')
     if now:
         dyaw = (got.yaw_deg - now['yaw_deg'] + 180) % 360 - 180

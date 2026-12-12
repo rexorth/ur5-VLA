@@ -331,39 +331,63 @@ where the wrist camera sees the tag(s), for example `--start printer_view` on `r
     --tag-size 0.060 [--record <logging.root>/printer_pose/FILE.json] [--views 3]
 ```
 
-It takes 15 frames (`--frames`), detects the tags, and saves each tag's pose in the printer frame, the tag
-size and how well the views agree, to `<logging.root>/printer_tag/registration.json`. The printer must be
-where the `printer:` line (or `--record`) says it is, and must not move afterwards relative to the tags. It
-refuses to save when the sightings disagree by more than 5 mm or 1.5 deg RMS.
+It takes 15 frames (`--frames`) from each view and detects the tags. For each tag, it finds the one pose in
+the printer frame whose corners best match every frame of every view, and prints how far the corners miss
+that pose (RMS, in pixels). It saves the poses and the tag size to
+`<logging.root>/printer_tag/registration.json`. The printer must be where the `printer:` line (or
+`--record`) says it is, and must not move afterwards relative to the tags. It refuses to save a tag whose
+corners miss by more than 1 px RMS. That means the printer, the tag, or the arm moved during a view, or the
+views disagree because the hand-eye is off.
 
-**Locate, each run.** Put the arm at the same kind of view and run:
+**Register from 2 or 3 views.** A tag seen nearly square on hardly moves its corners when it tilts a degree
+or two, so from one such view its tilt in the printer frame is poorly determined. In a test with one 80 mm
+tag square on at 0.45 m, one view put the tag's tilt 1.8 deg out. Locating from the same arm pose cancels
+most of that error, because the camera sees the same picture. From arm poses 12 to 20 deg away, the printer
+came out up to 7 mm off, and no check caught it. Two more views, from 20 to 25 deg to the side, brought the
+tilt error to 0.1 to 0.5 deg and the error from other poses to 4 mm or less, mostly under 2 mm. `register` prints
+a WARNING when a tag was seen from one view within 20 deg of square on. `--views N` lets you freedrive to N
+poses, press **Enter** then **d** at each, and hold still while it captures.
+
+**Locate, each run.** Put the arm at the pose you registered from (`printer_view`) and run:
 
 ```
 .venv-lerobot/bin/ur5vla tag-printer locate -c configs/door.yaml -p configs/policy/door_rl.yaml
 ```
 
-It prints the `printer:` line to paste into the policy file, the spread across frames and tags, the frame's
-tilt and its height against the table at registration, and the change from the policy file's `printer:`
-line. It exits non-zero, with no line to paste, when no registered tag is in view, or when any of these
-fails:
+The printer stands level on the table, so locate does not solve for a full 6-DOF pose. It finds the x, y,
+and yaw of a level printer at the registered table height whose tags put their corners closest to the
+corners detected, over every tag, frame, and view. The old way solved each tag on its own and inverted the
+chain, which multiplies the tag's rotation error by the tag's distance from the printer origin. In the test
+above, a 1.8 deg tag error put the printer 2 cm off, and the checks passed it.
 
-- The frame is tilted more than 2 deg. The printer stands on the table, so a tilt means a bad detection
-  (usually the single-tag rotation ambiguity), a wrong `--tag-size` or hand-eye, or a tag that moved.
-- The frame is more than 10 mm off the table height it was registered at. Same causes.
-- The estimates disagree by more than 5 mm or 1.5 deg RMS across frames and tags.
+It prints the `printer:` line to paste, the RMS corner error of that fit, the checks below, what the frames
+can and cannot show, and the change from the policy file's `printer:` line. It exits non-zero, with no line
+to paste, when no registered tag is in view, or when any of these fails:
 
-`--views N` (2 or 3) lets you freedrive to N poses, press **Enter** then **d** at each, and hold still while
-it captures. Views from different angles average out the single-tag ambiguity, so use them to register,
-and for any tag that is small or seen at a grazing angle.
+- The level printer misses the detected corners by more than 1 px RMS. The printer is not standing level
+  where it was registered, a tag moved on the case, or the hand-eye is wrong.
+- The tags, each solved on its own, tilt the printer frame more than 2 deg. A tag that was bumped, or peeled
+  off and stuck back, shows here. A tag seen square on can trip this check by itself, because its own solve
+  is that uncertain. If the corner fit is good, add a view or a second tag.
+- The tags are more than 10 mm off the height they were registered at. The printer is not on the table, a
+  tag moved, or the tag size or hand-eye is wrong.
+- The independent sightings disagree by more than 5 mm or 1.5 deg RMS. An independent sighting is one tag
+  from one view. The frames of one view repeat that view's error, so their agreement shows nothing about
+  accuracy. With one tag from one view, locate says that there is nothing independent to check against.
 
-**How accurate to expect.** The error is the hand-eye calibration's (`wrist_handeye.yaml`, a few mm) plus the
-tag's pose error (a few mm for a small tag at 30 cm, less for a large one or several), and nearly all of the
-tag's pose error is in the yaw and tilt, which the checks above catch. Treat x and y as good to roughly
-5 mm and yaw to 1 to 2 deg until you have checked it. The policy trained with the printer within 4 cm and 6 deg,
-so that is enough. To check it: after registering, move the printer a few centimetres, run `locate-printer`
-by touch and `tag-printer locate`, and compare the two `printer:` lines. They should agree to the
-numbers above. Do this again whenever the hand-eye is recalibrated or a tag is touched, and register
-again after either.
+**How accurate to expect.** In tests with one 80 mm tag square on at 0.45 m, about 0.5 m from the printer
+origin, locate from the registration pose came within 1.5 mm and 0.13 deg after seven moves of up to 4 cm
+and 4 deg. The worst move found was 2.9 mm and 0.35 deg off. That error comes from the detected corners,
+not the fit: with the tag's true pose in place of the registration, the error is 3.2 mm. In that geometry,
+each pixel of corner error moves the printer about 8 mm and 1 deg, and the detector finds corners to about
+0.2 px. Yaw is the weak part. It comes mostly from how far the tag turns within its own plane, and the
+farther the tag is from the printer origin along the table, the more a yaw error moves x and y. A larger
+tag, a tag nearer the bottom middle of the front face, a second tag, or `--views` at locate all help. Add the
+hand-eye error (`wrist_handeye.yaml`, a few mm), most of which cancels when you locate from the pose you
+registered from. The policy trained with the printer within 4 cm and 6 deg. To check it on the cell: after
+registering, move the printer a few centimetres, run `locate-printer` by touch and `tag-printer locate`, and
+compare the two `printer:` lines. Do this again whenever the hand-eye is recalibrated or a tag is touched,
+and register again after either.
 
 ## Logs
 
