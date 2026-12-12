@@ -566,3 +566,28 @@ def test_a_fixed_cameras_pose_file_round_trips(tmp_path):
     with pytest.raises(CalibrationError, match='neither'):
         load_camera_pose(tmp_path / 'bad.yaml')
 
+
+@needs_runtime
+def test_policy_check_step_prints_what_the_door_backend_made_of_each_look(door):
+    from ur5vla.cli import door_estimates
+    b, _ = door
+
+    def look(q, t, seq, rgb):
+        o = obs_at(q, t=t, rgb=rgb, seq=seq)
+        return door_estimates(b, o, b.infer(o).info)
+
+    lines = look(PRINTER_VIEW, 10.0, 0, cyan_image())
+    assert 'not seen yet, so the shut door from the printer: line' in lines[0]
+    assert lines[1:3] == ['wrist: no cyan blob', 'base: no new frame']
+    assert lines[3].startswith("F/T without the tool's weight: F (")
+    assert lines[4].startswith('gripper closure 0.00.  arm to printer ')
+    assert '(the guard stops under 20 mm)' in lines[4]
+
+    box = handle_box(b, PRINTER_VIEW)
+    lines = look(PRINTER_VIEW, 10.1, 1, cyan_image(box))
+    assert abs(float(lines[0].split()[1])) < 2.0 and 'last seen 0.03 s before' in lines[0]
+    assert lines[1].startswith('wrist: ') and lines[1].endswith(": taken")
+    assert float(lines[1].split(' mm off')[0].rsplit(', ', 1)[1]) < 5.0
+
+    lines = look(PRINTER_VIEW + np.deg2rad([8, 0, 0, 0, 0, 0]), 10.2, 2, cyan_image(box))
+    assert ': rejected, ' in lines[1] and 'last seen 0.13 s before' in lines[0]

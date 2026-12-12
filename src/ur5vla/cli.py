@@ -6,6 +6,8 @@
     ur5vla move         -c configs/cell.yaml (--pose NAME | --q J1 J2 J3 J4 J5 J6)   moveJ there, checked
     ur5vla probe-table  -c configs/cell.yaml [--table-z M]   lower the closed gripper onto the table, measure its length
     ur5vla policy-check -c configs/cell.yaml -p configs/policy/openpi.yaml   query, no motion
+    ur5vla policy-check -c configs/door.yaml -p configs/policy/door_rl.yaml --step
+                                                 one observation per Enter, with the door estimates
     ur5vla run          -c configs/cell.yaml -p configs/policy/openpi.yaml --prompt "..."
 
 Demonstrations:
@@ -54,7 +56,7 @@ from .cameras import CameraSource, build_cameras
 from .control import ControlLoop, SafetyLayer
 from .control.safety import cause, describe
 from .keys import KeyListener
-from .policy import BackendContext, backend_class, build_backend
+from .policy import BackendContext, PolicyDone, backend_class, build_backend
 from .perception.cube import CubeError
 from .perception.handeye import CalibrationError
 from .perception.tags import TagError
@@ -944,15 +946,27 @@ def cmd_policy_check(args) -> int:
         info = backend.connect()
         print(f'connected: {info}')
         loop = ControlLoop(cfg, arm, gripper, cameras, backend, info, ft)
-        for i in range(args.n):
+        door = cfg.policy['backend'] == 'door'
+        if args.step:
+            print('Enter: take an observation.  q then Enter: quit.')
+        for i in range(sys.maxsize if args.step else args.n):
+            if args.step and _quit_typed():
+                break
             obs = loop.observe(prompt)
             t0 = time.monotonic()
-            chunk = backend.infer(obs)
+            try:
+                chunk = backend.infer(obs)
+            except PolicyDone as exc:
+                print(f'[{i}] the policy would end the episode here: {exc}')
+                continue
             dt = time.monotonic() - t0
             dev = np.rad2deg(np.abs(chunk.q_targets - obs.q))
             print(f'[{i}] {dt * 1000:7.1f} ms  H={len(chunk.q_targets)} dt={chunk.dt:.4f}  '
                   f'|step0 - q| max {dev[0].max():6.2f} deg  |chunk - q| max {dev.max():6.2f} deg  '
                   f'gripper {chunk.gripper.min():.2f}..{chunk.gripper.max():.2f}')
+            if door:
+                for line in door_estimates(backend, obs, chunk.info):
+                    print('     ' + line)
     finally:
         with _ignore_sigint('ur5vla policy-check cleanup'):
             _run_closers(
@@ -963,6 +977,52 @@ def cmd_policy_check(args) -> int:
                 ('cameras', lambda: _stop_cameras(cameras)),
             )
     return 0
+
+
+def _quit_typed() -> bool:
+    """Wait for a line on stdin: True when it is q, or stdin has closed."""
+    try:
+        return input().strip().lower() == 'q'
+    except EOFError:
+        return True
+
+
+def door_estimates(backend, obs, info: dict) -> list[str]:
+    """What the door backend made of one observation: the door, the handle, each camera's look, the F/T
+    reading without the tool's weight, and the arm's clearance to the printer as its guard computes it."""
+    lo, hi = info['door_band_deg']
+    age = info['handle_age_s']
+    seen = ('not seen yet, so the shut door from the printer: line' if age is None
+            else f'last seen {age:.2f} s before')
+    lines = [f"door {info['door_deg']:5.1f} deg, may be {lo:.1f} to {hi:.1f} by now.  "
+             f"handle ({', '.join(f'{v:.4f}' for v in info['handle_live'])}) m, {seen}"]
+    for name in backend.eyes:
+        look = info['look'].get(name)
+        if look is None:
+            text = 'no new frame'
+        elif not look['found']:
+            text = 'no cyan blob'
+        else:
+            text = f"{look['pixels']} px at ({look['u']:.0f}, {look['v']:.0f})"
+            if 'off_circle_m' in look:
+                text += (f", {look['range_m']:.2f} m away, {look['off_circle_m'] * 1000:.1f} mm off the "
+                         f"handle's circle")
+            if not look['accepted']:
+                text += f": rejected, {look['why']}"
+            else:
+                text += ': taken' if look['fused'] else ': accepted, logged only (fuse: false)'
+        lines.append(f'{name}: {text}')
+    w = np.asarray(info['wrench'])
+    lines.append(f"F/T without the tool's weight: F ({', '.join(f'{v:+.1f}' for v in w[:3])}) N, "
+                 f"|F| {np.linalg.norm(w[:3]):.1f} N; torque ({', '.join(f'{v:+.2f}' for v in w[3:])}) N m, "
+                 f"|torque| {np.linalg.norm(w[3:]):.2f} N m; peaks {info['f_peak']:.1f} N, "
+                 f"{info['tau_peak']:.2f} N m")
+    limit = backend.cfg.clearance_m
+    guard = '' if limit is None else f' (the guard stops under {limit * 1000:.0f} mm)'
+    lines.append(f"gripper closure {info['closure']:.2f}.  arm to printer "
+                 f"{backend.clearance(obs.q, lo, hi) * 1000:.0f} mm{guard}.  "
+                 f"joints ({', '.join(f'{v:.1f}' for v in np.degrees(obs.q))}) deg")
+    return lines
 
 
 def _backend_context(cfg: config_mod.RunConfig, cameras: dict[str, CameraSource]) -> BackendContext:
@@ -2606,6 +2666,10 @@ def build_parser() -> argparse.ArgumentParser:
                         'when a line changes, so a pulse shorter than this can be missed')
     p = add('policy-check', cmd_policy_check, policy=True, dry=True)
     p.add_argument('-n', type=int, default=5, help='number of inferences')
+    p.add_argument('--step', action='store_true',
+                   help='take one observation each time Enter is pressed, until q then Enter (ignores -n). '
+                        'The door backend prints its estimates for each: the door angle, the handle, each '
+                        "camera's look, the F/T reading and the arm's clearance to the printer.")
     p = add('run', cmd_run, policy=True, dry=True, view=True)
     p.add_argument('--episodes', type=int, default=1)
     p.add_argument('--on-violation', choices=('stop', 'pause', 'ignore'), default='stop',

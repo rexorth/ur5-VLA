@@ -94,6 +94,32 @@ The arm connects receive-only and the gripper read-only, so nothing moves. This 
 the live joints, gripper, Axia80 and D415. Nothing is executed, so the targets drift further from
 the arm with each step; that is expected.
 
+To check the estimates by hand, add `--step` (it ignores `-n`):
+
+```
+.venv-lerobot/bin/ur5vla policy-check -c configs/door.yaml -p configs/policy/door_rl.yaml --step
+```
+
+Each time you press Enter, it takes one observation and prints what the policy would be given. Type
+`q` then Enter to stop.
+
+1. Move the arm to `printer_view` with the door shut.
+2. Press Enter. The first observation takes the door as shut, as an episode does.
+3. Open the door by hand to a known angle, then press Enter again. Repeat at other angles.
+
+For each observation it prints:
+
+- the door angle, and the range it may have reached by now at 50 deg/s;
+- the handle's centre in base, and how long ago a camera last saw it;
+- for each camera, the cyan blob it found: its pixels, its distance, how far its ray lands off the
+  handle's circle, and whether it was taken, or why it was rejected (the base camera is logged only);
+- the F/T reading with the tool's weight removed, which should be near 0 when nothing touches the
+  tool;
+- the gripper closure, the arm's clearance to the printer as the guard computes it, and the joints.
+
+When the door reads at least `success_deg` for `success_hold_s`, it prints that the policy would end
+the episode there.
+
 ### Step 2: shadow mode
 
 ```
