@@ -476,31 +476,36 @@ def dataset_class():
 # in a forked worker (ProcessPoolExecutor), and CUDA/NVENC cannot survive a fork from a parent that
 # already holds a CUDA context: if we opened an NVENC session here to test it, every forked encoder
 # would then fail at avcodec_open2. The subprocess keeps this (parent) process CUDA-free so the
-# workers initialize CUDA cleanly. It encodes what write_dataset asks for: 640x480 (NVENC rejects
-# tiny frames) and GOP 4 (NVENC rejects g < 4).
+# workers initialize CUDA cleanly. It encodes what write_dataset asks for: frames of the size given
+# (argv: width height) and GOP 4 (NVENC rejects g < 4). The size matters: NVENC refuses frames below
+# its minimum (145x49 on the workstation's GPU; 64x48 and 128x96 fail at avcodec_open2 with EINVAL),
+# so a probe at 640x480 passing says nothing about a camera recorded smaller.
 _NVENC_PROBE = (
-    "import io, numpy as np, av\n"
+    "import io, sys, numpy as np, av\n"
+    "w, h = int(sys.argv[1]), int(sys.argv[2])\n"
     "buf = io.BytesIO()\n"
     "with av.open(buf, 'w', format='mp4') as c:\n"
     "    s = c.add_stream('h264_nvenc', 30, options={'rc':'0','qp':'30','g':'4'})\n"
-    "    s.width, s.height, s.pix_fmt = 640, 480, 'yuv420p'\n"
+    "    s.width, s.height, s.pix_fmt = w, h, 'yuv420p'\n"
     "    for _ in range(3):\n"
-    "        for p in s.encode(av.VideoFrame.from_ndarray(np.zeros((480,640,3), np.uint8), 'rgb24')):\n"
+    "        for p in s.encode(av.VideoFrame.from_ndarray(np.zeros((h,w,3), np.uint8), 'rgb24')):\n"
     "            c.mux(p)\n"
     "    for p in s.encode():\n"
     "        c.mux(p)\n"
 )
 
 
-@functools.lru_cache(maxsize=1)
-def hw_h264_encoder_ok() -> bool:
-    """Whether NVIDIA NVENC can encode H.264 here -- the encoder is present AND a working GPU/driver
-    backs it. Probed once, in a subprocess (see _NVENC_PROBE). False on a CPU-only box (or the openpi
-    env without a GPU), so the caller falls back to libx264 rather than NVENC."""
+@functools.lru_cache(maxsize=None)
+def hw_h264_encoder_ok(width: int, height: int) -> bool:
+    """Whether NVIDIA NVENC can encode H.264 frames of width x height here -- the encoder is present,
+    a working GPU/driver backs it, and it takes frames that size. Probed once per size, in a
+    subprocess (see _NVENC_PROBE). False on a CPU-only box (or the openpi env without a GPU), so the
+    caller falls back to libx264 rather than NVENC."""
     import subprocess
     import sys
     try:
-        r = subprocess.run([sys.executable, '-c', _NVENC_PROBE], capture_output=True, timeout=60)
+        r = subprocess.run([sys.executable, '-c', _NVENC_PROBE, str(width), str(height)],
+                           capture_output=True, timeout=60)
         return r.returncode == 0
     except Exception:
         return False
@@ -522,12 +527,14 @@ def write_dataset(episodes: list[Episode], repo_id: str, root: str | Path, fps: 
     # every core and allocates large per-stream buffers, enough to hang this workstation encoding
     # three streams. Both H.264 paths decode everywhere (torchcodec/PyAV on the GPU node). Guarded:
     # the older lerobot openpi pins (v2.1) have no RGBEncoderConfig, so there we fall back to its own
-    # default codec.
+    # default codec. NVENC only if it takes every camera's frame size: one encoder serves them all.
+    feats = features(episodes[0], cameras, include_gripper, use_videos, include_ft)
+    sizes = {(f['shape'][1], f['shape'][0]) for f in feats.values() if f['dtype'] == 'video'}
     extra = {}
     if use_videos:
         try:
             from lerobot.datasets.video_utils import RGBEncoderConfig
-            if hw_h264_encoder_ok():
+            if all(hw_h264_encoder_ok(w, h) for w, h in sizes):
                 # NVENC rejects a GOP below 4 (g<=3 -> avcodec_open2 EINVAL). g=4 still keyframes
                 # every 4 frames -- effectively all-intra, so random-frame seeking for the dataloader
                 # stays as fast as the libx264 g=2 path. crf is mapped to constant-QP by LeRobot.
@@ -537,8 +544,7 @@ def write_dataset(episodes: list[Episode], repo_id: str, root: str | Path, fps: 
                 extra['encoder_threads'] = 12
         except Exception:
             pass
-    ds = LeRobotDataset.create(repo_id=repo_id, fps=fps, root=root, robot_type='ur5',
-                               features=features(episodes[0], cameras, include_gripper, use_videos, include_ft),
+    ds = LeRobotDataset.create(repo_id=repo_id, fps=fps, root=root, robot_type='ur5', features=feats,
                                use_videos=use_videos, **extra)
     reports = []
     for ep in episodes:
