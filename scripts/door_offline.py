@@ -32,7 +32,8 @@ from pathlib import Path
 import numpy as np
 
 from ur5vla import config as config_mod
-from ur5vla.policy.base import BackendContext, PolicyDone
+from ur5vla.cli import _backend_context
+from ur5vla.policy.base import PolicyDone
 from ur5vla.policy.door import DoorBackend
 from ur5vla.types import CameraIntrinsics, Frame, Observation
 
@@ -41,6 +42,16 @@ from ur5vla.types import CameraIntrinsics, Frame, Observation
 D415_640 = CameraIntrinsics(607.3008, 607.1533, 324.5818, 233.7083, 640, 480)
 OAK_BASE_640 = CameraIntrinsics(515.33, 514.68, 308.67, 239.00, 640, 480)
 INTRINSICS = {'wrist': D415_640, 'base': OAK_BASE_640}
+
+
+class OfflineCamera:
+    """Stands in for a started camera: all the context builder asks of one is its intrinsics."""
+
+    def __init__(self, intrinsics):
+        self._intrinsics = intrinsics
+
+    def intrinsics(self):
+        return self._intrinsics
 
 
 class ZeroPolicy:
@@ -89,7 +100,8 @@ def main(argv=None) -> int:
             print(f'no frames in {folder}', file=sys.stderr)
             return 2
     backend = DoorBackend(**params)
-    backend.attach(BackendContext(cfg, {name: INTRINSICS.get(name) for name in params['cameras']}))
+    cameras = {name: OfflineCamera(INTRINSICS.get(name)) for name in params['cameras']}
+    backend.attach(_backend_context(cfg, cameras))
     if args.no_policy:          # connect() loads the checkpoint; stand in for it
         import ur5vla.policy.door as door_mod
         backend.cfg.checkpoint = __file__

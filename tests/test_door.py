@@ -14,7 +14,8 @@ from ur5vla.cameras import build_cameras
 from ur5vla.config import ConfigError, FTSensorConfig
 from ur5vla.control import ControlLoop, Mode
 from ur5vla.control.safety import SafetyLayer, Violation, describe
-from ur5vla.policy import BackendContext, PolicyDone, backend_class, build_backend
+from ur5vla.cli import _backend_context
+from ur5vla.policy import PolicyDone, backend_class, build_backend
 from ur5vla.policy.replay import ReplayBackend
 from ur5vla.recording import TICKS, EpisodeRecorder
 from ur5vla.robot import NoGripper, SimArm
@@ -301,6 +302,16 @@ class StubPolicy:
         return self.action
 
 
+class StubCamera:
+    """A started camera, as far as _backend_context asks: its intrinsics."""
+
+    def __init__(self, intrinsics):
+        self._intrinsics = intrinsics
+
+    def intrinsics(self):
+        return self._intrinsics
+
+
 @pytest.fixture
 def door(monkeypatch, tmp_path):
     pytest.importorskip('torch', reason='the door backend runs from a venv with torch (.venv-lerobot)')
@@ -318,8 +329,8 @@ def door(monkeypatch, tmp_path):
     params = {k: v for k, v in cfg.policy.items() if k != 'backend'}
     params.update(runtime=str(RUNTIME), checkpoint=str(ckpt), time_scale=1.0)   # whatever the live file's run speed
     b = door_mod.DoorBackend(**params)
-    b.attach(BackendContext(cfg, {'wrist': CameraIntrinsics(607.3008, 607.1533, 324.5818, 233.7083, 640, 480),
-                                  'base': CameraIntrinsics(515.33, 514.68, 308.67, 239.0, 640, 480)}))
+    b.attach(_backend_context(cfg, {'wrist': StubCamera(CameraIntrinsics(607.3008, 607.1533, 324.5818, 233.7083, 640, 480)),
+                                    'base': StubCamera(CameraIntrinsics(515.33, 514.68, 308.67, 239.0, 640, 480))}))
     info = b.connect()
     b.reset()
     return b, info
@@ -548,12 +559,24 @@ def test_the_real_clearance_takes_the_worst_angle_of_the_band():
 
 
 @needs_runtime
+@pytest.mark.parametrize('missing, key', [('camera_poses', 'calibration'), ('intrinsics', 'intrinsics')])
+def test_a_policy_camera_without_a_pose_or_intrinsics_names_the_run_config_key(door, missing, key):
+    b, _ = door
+    ctx = b.ctx
+    fresh = type(b)(**{**b.cfg.__dict__, 'cameras': b.cfg.cameras})
+    setattr(ctx, missing, {k: v for k, v in getattr(ctx, missing).items() if k != 'wrist'})
+    fresh.attach(ctx)
+    with pytest.raises(ConfigError, match=f'cameras.wrist.{key}'):
+        fresh.connect()
+
+
+@needs_runtime
 def test_the_base_camera_is_logged_but_not_fused_while_its_pose_is_an_estimate(door):
     b, _ = door
     base = b.eyes['base']
-    assert not base.on_arm and not base.calibrated
+    assert not base.on_arm and not base.pose.calibrated
     q = PRINTER_VIEW
-    u, v = project(base.T_base_cam, base.intr, b.printer.handle_seen)
+    u, v = project(base.pose.T_base_cam, base.intr, b.printer.handle_seen)
     img = cyan_image((int(u) - 3, int(v) - 6, int(u) + 4, int(v) + 7))
     img[200:260, 0:30] = (77, 204, 224)                 # a bigger cyan thing at the edge: not the handle
     obs = obs_at(q, t=10.0)

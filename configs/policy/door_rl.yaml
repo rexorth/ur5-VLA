@@ -24,26 +24,25 @@ checkpoint: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl
 # +-6 deg of them, its yaw known to 2.5 deg.
 printer: {x: 0.9273, y: -0.1937, yaw_deg: 178.26}
 
-# The cameras the cyan handle is looked for in. Each cyan blob's ray (through the camera's calibration;
+# The cameras the cyan handle is looked for in. Each one's pose is its `calibration:` in the run config
+# (configs/door.yaml). Each cyan blob's ray (through the camera's calibration;
 # for the wrist, with the arm's pose when the frame was taken) must meet the circle the handle's centre
 # travels about the hinge within max_off_circle_m, at a distance within range_m. The newest accepted
 # sighting from any camera with `fuse: true` is the policy's. Hue: tuned on the 2026-11-06 door demo
 # (episode 8), whose saturated handle pixels cluster at 194-202 deg.
 cameras:
   wrist:
-    calibration: configs/calibration/wrist_handeye.yaml
     detector: {hue_deg: [185, 212], sat_min: 0.35, val_min: 0.20, min_pixels: 40,
                max_off_circle_m: 0.015, range_m: [0.20, 1.20]}
   # The base OAK sees the handle ~1.5 m away (~5 px wide at 640x480; ~100-200 px of blob) through the
   # whole swing in ep 8. Its pose is only the sim overlay's ESTIMATE (~4 deg off: the shut handle casts
   # 137 mm off the circle), so it is LOGGED ONLY (fuse: false) until an eye-to-hand calibration replaces
-  # the file. max_off_circle_m is wide only so the logs show where the estimate puts the handle: TIGHTEN
+  # its calibration file. max_off_circle_m is wide only so the logs show where the estimate puts the handle: TIGHTEN
   # it to ~0.02 with a real calibration.
   # Colour: the OAK's white balance puts the handle at hue 184-186 deg, bright (value ~0.7-0.8); the
   # UR5's light-blue joint caps sit at 200-204 and the cell's faint cyan-blue background is dark (value
   # ~0.17). This gate isolates the handle on ep 8 from shut to 90 deg.
   base:
-    calibration: configs/calibration/base_overlay_estimate.yaml
     fuse: false
     detector: {hue_deg: [176, 194], sat_min: 0.40, val_min: 0.45, min_pixels: 15, max_blobs: 10,
                max_off_circle_m: 0.20, range_m: [0.8, 2.5]}

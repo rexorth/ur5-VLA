@@ -101,18 +101,15 @@ new)
 include: [door_nocams.yaml]
 robot: {dry_run: true}
 cameras:
-  base: {type: synthetic, width: 640, height: 480, fps: 30}
-  wrist: {type: synthetic, width: 640, height: 480, fps: 30}
+  # Synthetic cameras report no intrinsics, so each gets the real camera's.
+  base: {type: synthetic, width: 640, height: 480, fps: 30, calibration: $REPO/configs/calibration/base_overlay_estimate.yaml,
+         intrinsics: {fx: 515.33, fy: 514.68, cx: 308.67, cy: 239.0, width: 640, height: 480}}
+  wrist: {type: synthetic, width: 640, height: 480, fps: 30, calibration: $REPO/configs/calibration/wrist_handeye.yaml,
+          intrinsics: {fx: 607.3008, fy: 607.1533, cx: 324.5818, cy: 233.7083, width: 640, height: 480}}
 logging: {root: $A}
 EOF
-  # The door policy with intrinsics (synthetic cameras report none). Policy files have no include.
-  .venv/bin/python - "$E/door_rl_dry.yaml" <<'PY'
-import sys, yaml
-p = yaml.safe_load(open('configs/policy/door_rl.yaml'))
-p['cameras']['wrist']['intrinsics'] = dict(fx=607.3008, fy=607.1533, cx=324.5818, cy=233.7083, width=640, height=480)
-p['cameras']['base']['intrinsics'] = dict(fx=515.33, fy=514.68, cx=308.67, cy=239.0, width=640, height=480)
-yaml.safe_dump(p, open(sys.argv[1], 'w'), sort_keys=False)
-PY
+  # The door policy as it is: its cameras' pose and intrinsics are door_dry.yaml's. Policy files have no include.
+  cp configs/policy/door_rl.yaml "$E/door_rl_dry.yaml"
   git rev-parse HEAD > "$E/git_head.txt"; git status --porcelain > "$E/git_status.txt"
   echo "$E"
   ;;

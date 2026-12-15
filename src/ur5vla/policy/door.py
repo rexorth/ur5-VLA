@@ -50,8 +50,7 @@ import numpy as np
 
 from ..config import ConfigError, from_dict
 from ..control.safety import Violation
-from ..perception.handeye import FixedCamera, HandEye, load_camera_pose
-from ..types import ActionChunk, CameraIntrinsics, Observation, PolicyInfo
+from ..types import ActionChunk, CameraIntrinsics, CameraPose, Observation, PolicyInfo
 from .base import BackendContext, PolicyBackend, PolicyDone
 
 log = logging.getLogger(__name__)
@@ -89,13 +88,9 @@ class HandleDetectorConfig:
 @dataclass
 class HandleCameraConfig:
     """One camera the handle is looked for in (policy.cameras.<name>; the name is the cameras config's)."""
-    # Its calibration: a hand-eye file (T_flange_cam: the camera rides on the arm) or a fixed camera's
-    # (T_base_cam). A fixed camera's file marked `calibrated: false` is an estimate: log only.
-    calibration: str
+    # Its pose and intrinsics are the run config's: cameras.<name>.calibration and .intrinsics. A fixed
+    # camera's file marked `calibrated: false` is an estimate: log only (fuse: false).
     detector: dict[str, Any] = field(default_factory=dict)
-    # Override the camera's own intrinsics (fx, fy, cx, cy, width, height): only for a camera that
-    # reports none, such as a dry run's synthetic one.
-    intrinsics: dict[str, float] | None = None
     fuse: bool = True               # False: detect and log, but don't tell the policy
 
 
@@ -147,7 +142,7 @@ class DoorConfig:
             raise ConfigError('policy.clearance_m must be > 0, or null to turn the guard off')
         if not isinstance(self.cameras, dict) or not self.cameras:
             raise ConfigError('policy.cameras: give at least one camera to look for the handle in '
-                              '(name: {calibration: ...})')
+                              '(name: {detector: ...})')
         self.door_range_deg = tuple(float(v) for v in self.door_range_deg)
         if self.door_max_age_s <= 0 or (self.door_rate_deg_s is not None and self.door_rate_deg_s <= 0):
             raise ConfigError('policy.door_max_age_s and door_rate_deg_s must be > 0')
@@ -210,21 +205,19 @@ class Eye:
     cfg: HandleCameraConfig
     detector: HandleDetectorConfig
     intr: CameraIntrinsics | None = None
-    T_flange_cam: np.ndarray | None = None   # a camera on the arm
-    T_base_cam: np.ndarray | None = None     # a camera fixed in the cell
-    calibrated: bool = True
+    pose: CameraPose | None = None
     last_seq: int | None = None
     accepted: int = 0
 
     @property
     def on_arm(self) -> bool:
-        return self.T_flange_cam is not None
+        return self.pose.on_arm
 
     def describe(self) -> dict[str, Any]:
-        i = self.intr
-        return {'calibration': self.cfg.calibration, 'mount': 'arm' if self.on_arm else 'fixed',
-                'T': (self.T_flange_cam if self.on_arm else self.T_base_cam).tolist(),
-                'calibrated': self.calibrated, 'fuse': self.cfg.fuse,
+        i, pose = self.intr, self.pose
+        return {'calibration': pose.source, 'mount': 'arm' if self.on_arm else 'fixed',
+                'T': (pose.T_flange_cam if self.on_arm else pose.T_base_cam).tolist(),
+                'calibrated': pose.calibrated, 'fuse': self.cfg.fuse,
                 'intrinsics': None if i is None else {'fx': i.fx, 'fy': i.fy, 'cx': i.cx, 'cy': i.cy},
                 'detector': vars(self.detector)}
 
@@ -259,26 +252,24 @@ class DoorBackend(PolicyBackend):
     def attach(self, ctx: BackendContext) -> None:
         self.ctx = ctx
         for eye in self.eyes.values():
-            if eye.cfg.intrinsics is not None:
-                i = eye.cfg.intrinsics
-                eye.intr = CameraIntrinsics(float(i['fx']), float(i['fy']), float(i['cx']), float(i['cy']),
-                                            int(i.get('width', 640)), int(i.get('height', 480)))
-            else:
-                eye.intr = ctx.intrinsics.get(eye.name)
+            eye.intr = ctx.intrinsics.get(eye.name)
+            eye.pose = ctx.camera_poses.get(eye.name)
 
     def connect(self) -> PolicyInfo:
         c = self.cfg
         if self.ctx is None:
-            raise RuntimeError('DoorBackend.connect() before attach(): it needs the run config')
-        run = self.ctx.cfg
+            raise RuntimeError('DoorBackend.connect() before attach(): it needs the run context')
+        ctx = self.ctx
         for eye in self.eyes.values():
-            if eye.name not in run.cameras:
+            if eye.name not in ctx.cfg.cameras:
                 raise ConfigError(f'policy.cameras.{eye.name}: no camera {eye.name!r} in the cameras config')
             if eye.intr is None:
                 raise ConfigError(f'camera {eye.name!r} reports no intrinsics; give '
-                                  f'policy.cameras.{eye.name}.intrinsics')
-        fts = run.ft_sensor
-        if fts.type == 'none' or fts.tare_q_deg is None or fts.tool_mass_kg is None:
+                                  f'cameras.{eye.name}.intrinsics in the run config')
+            if eye.pose is None:
+                raise ConfigError(f'camera {eye.name!r} has no calibration; give '
+                                  f'cameras.{eye.name}.calibration in the run config')
+        if ctx.ft_tare_q is None or ctx.tool_mass_kg is None:
             raise ConfigError('the door policy reads the contact wrench: it needs the F/T sensor, '
                               'ft_sensor.tare_q_deg and ft_sensor.tool_mass_kg')
         if not Path(c.checkpoint).expanduser().is_file():
@@ -295,10 +286,10 @@ class DoorBackend(PolicyBackend):
         p = c.printer
         kw = {} if 'z' not in p else {'z': float(p['z'])}
         self.printer = RT.PrinterPose.from_measured(float(p['x']), float(p['y']), math.radians(p['yaw_deg']), **kw)
-        self.tool = RT.ToolWeight(q_tare=np.deg2rad(fts.tare_q_deg), mass=fts.tool_mass_kg, com=fts.tool_com_m)
+        self.tool = RT.ToolWeight(q_tare=ctx.ft_tare_q, mass=ctx.tool_mass_kg, com=ctx.tool_com_m)
         self.observer, self.chain = RT.Observer(self.printer), RT.Chain()
         for eye in self.eyes.values():
-            self._load_pose(eye)
+            self._check_pose(eye)
         self.door_deg = self.printer.door_deg(self.printer.handle_seen)
         try:                            # can the runtime's watchdog take several door angles at once?
             RT.watchdog_clearance(np.zeros(6), self.printer, np.array([0.0, 10.0]))
@@ -326,30 +317,24 @@ class DoorBackend(PolicyBackend):
                       'printer': dict(p), 'handle_seen': self.printer.handle_seen.tolist(),
                       'yaw_seen_deg': yaw_off,
                       'cameras': {name: eye.describe() for name, eye in self.eyes.items()},
-                      'tool': {'mass_kg': fts.tool_mass_kg, 'com_m': list(fts.tool_com_m),
-                               'tare_q_deg': list(fts.tare_q_deg)},
+                      'tool': {'mass_kg': ctx.tool_mass_kg, 'com_m': ctx.tool_com_m.tolist(),
+                               'tare_q_deg': np.rad2deg(ctx.ft_tare_q).tolist()},
                       'clearance_m': c.clearance_m, 'door_max_age_s': c.door_max_age_s,
                       'door_rate_deg_s': c.door_rate_deg_s,
                       'success_deg': c.success_deg, 'success_hold_s': c.success_hold_s,
                       'time_scale': c.time_scale})
 
-    def _load_pose(self, eye: Eye) -> None:
-        pose = load_camera_pose(eye.cfg.calibration)
-        if pose.camera and pose.camera != eye.name:
-            raise ConfigError(f'{eye.cfg.calibration} calibrates camera {pose.camera!r}, not {eye.name!r}')
-        if isinstance(pose, HandEye):
-            eye.T_flange_cam = pose.T_flange_cam
+    def _check_pose(self, eye: Eye) -> None:
+        pose = eye.pose
+        if pose.on_arm:
             if not np.allclose(pose.T_flange_cam, self.RT.T_FLANGE_CAM, atol=1e-3):
                 log.warning('the hand-eye calibration in %s differs from the one the policy trained with '
                             '(door_policy_runtime.T_FLANGE_CAM): the handle rays use the file, the '
-                            'clearance guard the runtime\'s copy', eye.cfg.calibration)
-        else:
-            assert isinstance(pose, FixedCamera)
-            eye.T_base_cam, eye.calibrated = pose.T_base_cam, pose.calibrated
-            if eye.cfg.fuse and not pose.calibrated:
-                raise ConfigError(f'{eye.cfg.calibration} is an estimate, not a calibration: the '
-                                  f'{eye.name!r} camera can only be logged (policy.cameras.{eye.name}.fuse: '
-                                  f'false) until an eye-to-hand calibration replaces it')
+                            'clearance guard the runtime\'s copy', pose.source)
+        elif eye.cfg.fuse and not pose.calibrated:
+            raise ConfigError(f'{pose.source} is an estimate, not a calibration: the '
+                              f'{eye.name!r} camera can only be logged (policy.cameras.{eye.name}.fuse: '
+                              f'false) until an eye-to-hand calibration replaces it')
 
     def guards(self) -> list:
         return [] if self.cfg.clearance_m is None else [self.clearance_guard]
@@ -534,8 +519,8 @@ class DoorBackend(PolicyBackend):
     def camera_pose(self, eye: Eye, q: np.ndarray) -> np.ndarray:
         """T_base_cam: the camera's pose in base, for the arm at joints q."""
         if eye.on_arm:
-            return self.RT.fk_frames(np.asarray(q, dtype=float)[None])[-1][0] @ eye.T_flange_cam
-        return eye.T_base_cam
+            return self.RT.fk_frames(np.asarray(q, dtype=float)[None])[-1][0] @ eye.pose.T_flange_cam
+        return eye.pose.T_base_cam
 
     @staticmethod
     def ray_from(T: np.ndarray, intr: CameraIntrinsics, u: float, v: float) -> tuple[np.ndarray, np.ndarray]:

@@ -22,6 +22,11 @@ cameras:
   # The policy reads only the wrist D415's colour image (no depth: unreliable on the door glass).
   # The base OAK is still recorded, for review. Only ONE OAK (two brown out the current USB hubs).
   base2: null
+  # Where each camera is, for the policy: wrist is on the arm (hand-eye), base is fixed in the cell
+  # (a sim-overlay ESTIMATE until an eye-to-hand calibration replaces it: the policy logs it only).
+  # Here, not in sections/cameras.yaml: the files are git-ignored and other cells don't have them.
+  wrist: {calibration: configs/calibration/wrist_handeye.yaml}
+  base: {calibration: configs/calibration/base_overlay_estimate.yaml}
 
 robot:
   # The policy trained on a rigid arm. The policy file also sets `compliance: false`.

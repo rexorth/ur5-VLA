@@ -60,7 +60,7 @@ from .keys import KeyListener
 from .policy import BackendContext, PolicyDone, backend_class, build_backend
 from .perception.cube import CubeError
 from .perception import basecam
-from .perception.handeye import CalibrationError
+from .perception.handeye import CalibrationError, HandEye, load_camera_pose
 from .perception.tags import TagError
 from .recording import EpisodeRecorder
 from .skills.pickplace import SkillError
@@ -68,7 +68,7 @@ from .robot import ArmError, RobotNotReady, make_arm, make_ft_sensor, make_gripp
 from .robot.io import LEGEND as IO_LEGEND, SETTABLE_HELP as IO_SETTABLE, parse_setting
 from .robot.ft_sensor import ToolWeight
 from .robot.kinematics import fk, tool_point
-from .types import ROBOT_MODES, SAFETY_MODES
+from .types import ROBOT_MODES, SAFETY_MODES, CameraIntrinsics, CameraPose
 
 log = logging.getLogger('ur5vla')
 
@@ -2196,10 +2196,10 @@ def _basecam_handle_check(cfg: config_mod.RunConfig, camera: str, fit, rgb, intr
     detector = from_dict(HandleDetectorConfig, eye.get('detector') or {}, f'policy.cameras.{camera}.detector')
     print('\nshut-handle check (the model\'s shut handle against the cyan blob the door backend finds):')
     poses = [('this calibration', fit.T_base_cam)]
-    if eye.get('calibration'):
+    current = cfg.cameras.get(camera, {}).get('calibration')
+    if current:
         try:
-            poses.append((f'now in the policy file ({eye["calibration"]})',
-                          load_camera_pose(eye['calibration']).T_base_cam))
+            poses.append((f'now in the run config ({current})', load_camera_pose(current).T_base_cam))
         except (CalibrationError, AttributeError) as exc:
             print(f'  (cannot compare with the current file: {exc})')
     for what, T in poses:
@@ -2265,8 +2265,10 @@ def cmd_calibrate_basecam(args) -> int:
         return 1
     path = fit.fixed_camera(camera, note).save(out)
     print(f'written: {path}')
-    print(f'\nto use it, in the policy file under cameras.{camera}:\n'
-          f'    calibration: {path}\n    fuse: true\n    detector: {{max_off_circle_m: 0.02}}   '
+    print(f'\nto use it, in the run config under cameras.{camera}:\n'
+          f'    calibration: {path}\n'
+          f'and in the policy file under cameras.{camera}:\n'
+          f'    fuse: true\n    detector: {{max_off_circle_m: 0.02}}   '
           f'# keep the other detector keys; this tightens 0.20')
     return 0
 
