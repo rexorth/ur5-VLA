@@ -315,6 +315,12 @@ An ID of `null` takes the first device of that type, which is fine with one of e
 camera placement before recording demos and keep them for deployment: the model expects the view
 it was trained on.
 
+**Where is it?** A policy backend that needs a camera's pose reads `calibration:` under the camera:
+the path of its hand-eye file (a camera on the arm) or fixed-camera file (a camera in the cell).
+`intrinsics: {fx, fy, cx, cy, width, height}` is used only when the driver reports none, as a dry
+run's synthetic camera does. Neither key reaches the driver. A calibration naming another camera, or
+a missing file, stops the run at startup.
+
 #### Image settings
 
 The cameras' focus is fixed, and their exposure and white balance follow the light, within
@@ -1370,7 +1376,7 @@ uv run scripts/serve_policy.py [--port=8000] [--default_prompt="..."] [--record]
 
 | Key | Backend | Meaning |
 |---|---|---|
-| `backend` | both | `openpi`, `lerobot`, `replay` or `door`, or `package.module:Class` for a backend of your own (a `PolicyBackend` subclass) |
+| `backend` | both | `openpi`, `lerobot`, `replay` or `door`, `package.module:Class` or `/absolute/path/file.py:Class` for a backend of your own (a `PolicyBackend` subclass) |
 | `host`, `port` | both | Where the server listens |
 | `action_hz` | both | Rate of the training data's actions; sets the chunk's step spacing |
 | `camera_map` | both | Logical camera (`base`, `wrist`) → the policy's camera name |

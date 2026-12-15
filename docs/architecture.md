@@ -400,6 +400,13 @@ names and unit conversion; the server applies its own checkpoint's normalisation
   `policy_done`. `chunk_refused()` follows an `infer()` whose chunk the loop refused (`late` or
   `reset`), so a backend that remembers its own output can forget it: the door policy puts back its
   last action, gripper command and chain target.
+- **The context.** `attach(ctx)` gets a `BackendContext`: the run's `cfg` and `intrinsics`, plus
+  `camera_poses` (a `CameraPose` for each camera with a `calibration:`, either on the arm,
+  `T_flange_cam`, or fixed in the cell, `T_base_cam`), `ft_tare_q` (6, rad), `tool_mass_kg` and
+  `tool_com_m` (3, m). The F/T fields are None without an F/T sensor. A backend from outside this
+  package reads these and its own policy section, never `cfg`. The CLI builds them from the run
+  config: each camera's `calibration:` file and optional `intrinsics:` (used only when the driver
+  reports none), and the `ft_sensor` block.
 - **One output form.** Every `ActionChunk` holds absolute joint targets in radians (H×6), a gripper
   value per step (0 open … 1 closed), the step spacing `dt`, and `t_start`, when step 0 is due:
   the time of the observation it answers, or for the door policy, whose steps run on from its last
@@ -411,6 +418,9 @@ names and unit conversion; the server applies its own checkpoint's normalisation
 - **`ActionMapping`** converts a policy's action vector to that form: `action_mode: delta` adds the
   observed joints; `gripper_open`/`gripper_closed` map the policy's gripper values to 0…1 (and the
   measured gripper back, for the state); `gripper_index` is the action column holding the gripper.
+- **Where a backend lives.** `backend:` is a built-in name, `package.module:Class` for an installed
+  package, or `/absolute/path/file.py:Class` for a file that is not installed anywhere. The file
+  is loaded once per path.
 - **Lazy imports.** Backends are built by name and imported on first use, because openpi-client and
   LeRobot live in different venvs ([Environments](#environments)).
 

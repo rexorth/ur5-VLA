@@ -15,8 +15,8 @@ from step 3 on.
 
 | File | What it is |
 |---|---|
-| `configs/door.yaml` | The cell for this task (a master of its own): the joint limits, the TCP speed, gripper force 0.1 and the tool-weight model |
-| `configs/policy/door_rl.yaml` | The policy: runtime path, checkpoint, printer pose, the cameras and their handle detectors, gripper calibration, guard, success, door-angle age, time scale |
+| `configs/door.yaml` | The cell for this task (a master of its own): the joint limits, the TCP speed, gripper force 0.1, the tool-weight model and the cameras' calibration files |
+| `configs/policy/door_rl.yaml` | The policy: runtime path, checkpoint, printer pose, the cameras' handle detectors, gripper calibration, guard, success, door-angle age, time scale |
 | `configs/calibration/base_overlay_estimate.yaml` | The base OAK's pose in the robot base frame, read off the sim overlay by eye: an ESTIMATE, so that camera is logged only |
 | `src/ur5vla/policy/door.py` | The `door` backend |
 | `scripts/door_offline.py` | Bring-up step 1: a recorded episode through the backend, offline |
@@ -57,7 +57,9 @@ runs in-process (no server, about 2 ms per step).
    reads the F/T sensor at each, and prints the leftover of the current model, then the refit's
    `tool_mass_kg` and `tool_com_m` to paste. It never writes the config. Leftovers within the
    training's own noise (about 1.5 N per force axis and 0.08 N·m per torque axis) are acceptable.
-5. **The cameras.** Each entry under `cameras:` in the policy file names its calibration file:
+5. **The cameras.** Each camera the policy looks in names its calibration file under `cameras:` in
+   the run config (`configs/door.yaml`), as `calibration:`. The policy file holds only its detector
+   and `fuse`:
    - The wrist D415's hand-eye calibration, `configs/calibration/wrist_handeye.yaml`. `connect` warns
      if it differs from the one the policy trained with.
    - The base OAK's pose, `configs/calibration/base_overlay_estimate.yaml`. This is the sim overlay's
@@ -66,7 +68,9 @@ runs in-process (no server, about 2 ms per step).
      `connect` refuses `fuse: true` with a file marked `calibrated: false`. An eye-to-hand calibration
      must replace the file first. See [Base camera](#base-camera).
 
-   Intrinsics come from the cameras themselves.
+   Intrinsics come from the cameras themselves. A camera that reports none (a dry run's synthetic
+   one) takes `intrinsics: {fx, fy, cx, cy, width, height}` from its run-config entry. `connect`
+   refuses a policy camera with no calibration or no intrinsics, and names the key to add.
 
 ## Bring-up, in order
 
@@ -204,10 +208,15 @@ ur5vla calibrate-basecam -c configs/door.yaml -p configs/policy/door_rl.yaml --t
 1. Measure the printer pose first (the check at the end compares against it).
 2. Run the command, capture 12 to 15 views, and finish with the arm out of the camera's view of the handle.
 3. If the fit is good, it writes `configs/calibration/base_eye_to_hand.yaml` and prints the policy
-   lines to change. It does not edit the policy file; paste them under `cameras.base`:
+   lines to change. It edits no config. Paste the calibration under `cameras.base` in `configs/door.yaml`:
 
    ```yaml
        calibration: configs/calibration/base_eye_to_hand.yaml
+   ```
+
+   and these under `cameras.base` in the policy file:
+
+   ```yaml
        fuse: true
        detector: {max_off_circle_m: 0.02}    # keep the other detector keys; this tightens 0.20
    ```
