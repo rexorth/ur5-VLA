@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from ..types import ActionChunk, Observation, PolicyInfo
+from ..types import ActionChunk, CameraPose, Observation, PolicyInfo
 
 ACTION_MODES = ('absolute', 'delta')
 
@@ -65,9 +65,18 @@ class PolicyBackend(ABC):
 
 @dataclass
 class BackendContext:
-    """Handed to PolicyBackend.attach(): the run's config and what its cameras report."""
-    cfg: Any                                # config.RunConfig
+    """Handed to PolicyBackend.attach(): what the run knows and an Observation does not carry.
+
+    A backend from outside this package reads these fields and its own policy-file section, never
+    `cfg`. The F/T fields are None when `ft_sensor.type` is `none` or the value is not configured.
+    """
+    cfg: Any                                # config.RunConfig (for backends in this package)
     intrinsics: dict[str, Any] = field(default_factory=dict)   # camera name -> CameraIntrinsics | None
+    # Camera name -> calibrated pose (cameras.<name>.calibration); a camera without one is absent.
+    camera_poses: dict[str, CameraPose] = field(default_factory=dict)
+    ft_tare_q: np.ndarray | None = None     # (6,) rad: the arm's pose when the F/T sensor was zeroed
+    tool_mass_kg: float | None = None       # kg: the tool past the F/T sensor
+    tool_com_m: np.ndarray | None = None    # (3,) m: its centre of mass, in the flange's axes
 
 
 @dataclass

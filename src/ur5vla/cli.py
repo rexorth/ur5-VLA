@@ -1063,9 +1063,46 @@ def door_estimates(backend, obs, info: dict) -> list[str]:
     return lines
 
 
+def _camera_pose(name: str, path: str) -> CameraPose:
+    """The calibrated pose in a camera's calibration file; ConfigError if it is missing, unreadable
+    or belongs to another camera."""
+    try:
+        pose = load_camera_pose(path)
+    except CalibrationError as exc:
+        raise config_mod.ConfigError(f'cameras.{name}.calibration: {exc}') from exc
+    if pose.camera and pose.camera != name:
+        raise config_mod.ConfigError(f'cameras.{name}.calibration: {path} calibrates camera '
+                                     f'{pose.camera!r}, not {name!r}')
+    if isinstance(pose, HandEye):
+        return CameraPose(T_flange_cam=pose.T_flange_cam, source=str(path))
+    return CameraPose(T_base_cam=pose.T_base_cam, calibrated=pose.calibrated, source=str(path))
+
+
 def _backend_context(cfg: config_mod.RunConfig, cameras: dict[str, CameraSource]) -> BackendContext:
-    """What PolicyBackend.attach() gets: the config, and each started camera's intrinsics."""
-    return BackendContext(cfg, {name: cam.intrinsics() for name, cam in cameras.items()})
+    """What PolicyBackend.attach() gets: each started camera's intrinsics (the driver's, else the
+    config's `intrinsics:`) and calibrated pose, and the F/T tare and tool."""
+    intrinsics = {}
+    for name, cam in cameras.items():
+        intr = cam.intrinsics()
+        override = cfg.cameras.get(name, {}).get('intrinsics')
+        if intr is None and override is not None:
+            try:
+                intr = CameraIntrinsics(float(override['fx']), float(override['fy']), float(override['cx']),
+                                        float(override['cy']), int(override.get('width', 640)),
+                                        int(override.get('height', 480)))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise config_mod.ConfigError(f'cameras.{name}.intrinsics needs fx, fy, cx, cy (and '
+                                             f'width, height): {exc!r}') from exc
+        intrinsics[name] = intr
+    poses = {name: _camera_pose(name, path) for name in cameras
+             if (path := cfg.cameras.get(name, {}).get('calibration'))}
+    fts = cfg.ft_sensor
+    has_ft = fts.type != 'none'
+    return BackendContext(
+        cfg, intrinsics, poses,
+        ft_tare_q=np.deg2rad(fts.tare_q_deg) if has_ft and fts.tare_q_deg is not None else None,
+        tool_mass_kg=fts.tool_mass_kg if has_ft else None,
+        tool_com_m=np.asarray(fts.tool_com_m, dtype=float) if has_ft else None)
 
 
 def cmd_run(args) -> int:
@@ -2147,9 +2184,8 @@ keys: [Enter] capture a view  [u] undo  [d] done  [q] quit without saving"""
 
 def _basecam_handle_check(cfg: config_mod.RunConfig, camera: str, fit, rgb, intr) -> None:
     """The shut-handle check, with the policy file's printer pose and the camera's detector, for the new
-    calibration and, to compare, for the one the policy file uses now."""
+    calibration and, to compare, for the one the run config's cameras.<name>.calibration names now."""
     from .config import from_dict
-    from .perception.handeye import load_camera_pose
     from .policy.door import DoorBackend, HandleDetectorConfig, load_runtime
     policy = cfg.policy or {}
     p = policy['printer']

@@ -70,6 +70,31 @@ class CameraIntrinsics:
         return CameraIntrinsics(self.fy, self.fx, cx, cy, self.height, self.width, self.coeffs)
 
 
+@dataclass(frozen=True, eq=False)
+class CameraPose:
+    """A camera's calibrated pose: exactly one of `T_flange_cam` (a camera on the arm) or
+    `T_base_cam` (a camera fixed in the cell).
+
+    Both are 4x4 and give the camera frame, in OpenCV optical axes (x right, y down, z forward).
+    The flange frame is UR tool0, with no TCP offset.
+    """
+    T_flange_cam: np.ndarray | None = None  # camera in the flange frame
+    T_base_cam: np.ndarray | None = None    # camera in the robot base frame
+    calibrated: bool = True                 # False: an estimate, not a calibration
+    source: str = ''                        # the calibration file's path, for logs
+
+    def __post_init__(self):
+        if (self.T_flange_cam is None) == (self.T_base_cam is None):
+            raise ValueError('CameraPose needs exactly one of T_flange_cam and T_base_cam')
+        T = self.T_flange_cam if self.T_flange_cam is not None else self.T_base_cam
+        if np.shape(T) != (4, 4):
+            raise ValueError(f'CameraPose transform must be 4x4, got {np.shape(T)}')
+
+    @property
+    def on_arm(self) -> bool:
+        return self.T_flange_cam is not None
+
+
 @dataclass
 class CameraHealth:
     name: str
