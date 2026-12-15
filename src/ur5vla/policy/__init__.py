@@ -3,7 +3,8 @@
 Imported on first use: openpi-client and lerobot live in separate venvs, so each backend module
 may only import cleanly in its own. `backend:` is one of BACKENDS' names, `package.module:Class`
 for a backend that lives outside this package (any PolicyBackend subclass importable from the venv),
-or `/absolute/path/file.py:Class` for one in a file that is not installed anywhere.
+or `/absolute/path/file.py:Class` for one in a file that is not installed anywhere (`~` is expanded
+for this form).
 """
 
 from __future__ import annotations
@@ -28,7 +29,6 @@ BACKENDS: dict[str, str] = {
 
 
 def _load_file_module(path: Path):
-    """The module in the .py file at `path`, loaded once per path."""
     name = '_ur5vla_backend_' + ''.join(c if c.isalnum() else '_' for c in str(path))
     if name in sys.modules:
         return sys.modules[name]

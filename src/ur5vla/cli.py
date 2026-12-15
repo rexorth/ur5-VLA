@@ -976,7 +976,7 @@ def cmd_policy_check(args) -> int:
     try:
         gripper.connect(read_only=True)
         ft.connect()
-        backend.attach(_backend_context(cfg, cameras))
+        backend.attach(_backend_context(cfg, {name: cam.intrinsics() for name, cam in cameras.items()}))
         info = backend.connect()
         print(f'connected: {info}')
         loop = ControlLoop(cfg, arm, gripper, cameras, backend, info, ft)
@@ -1064,8 +1064,6 @@ def door_estimates(backend, obs, info: dict) -> list[str]:
 
 
 def _camera_pose(name: str, path: str) -> CameraPose:
-    """The calibrated pose in a camera's calibration file; ConfigError if it is missing, unreadable
-    or belongs to another camera."""
     try:
         pose = load_camera_pose(path)
     except CalibrationError as exc:
@@ -1078,12 +1076,11 @@ def _camera_pose(name: str, path: str) -> CameraPose:
     return CameraPose(T_base_cam=pose.T_base_cam, calibrated=pose.calibrated, source=str(path))
 
 
-def _backend_context(cfg: config_mod.RunConfig, cameras: dict[str, CameraSource]) -> BackendContext:
-    """What PolicyBackend.attach() gets: each started camera's intrinsics (the driver's, else the
-    config's `intrinsics:`) and calibrated pose, and the F/T tare and tool."""
-    intrinsics = {}
-    for name, cam in cameras.items():
-        intr = cam.intrinsics()
+def _backend_context(cfg: config_mod.RunConfig, intrinsics: dict[str, CameraIntrinsics | None]
+                     ) -> BackendContext:
+    """What PolicyBackend.attach() gets; a camera's intrinsics are the driver's, else cameras.<name>.intrinsics."""
+    resolved = {}
+    for name, intr in intrinsics.items():
         override = cfg.cameras.get(name, {}).get('intrinsics')
         if intr is None and override is not None:
             try:
@@ -1093,13 +1090,13 @@ def _backend_context(cfg: config_mod.RunConfig, cameras: dict[str, CameraSource]
             except (KeyError, TypeError, ValueError) as exc:
                 raise config_mod.ConfigError(f'cameras.{name}.intrinsics needs fx, fy, cx, cy (and '
                                              f'width, height): {exc!r}') from exc
-        intrinsics[name] = intr
-    poses = {name: _camera_pose(name, path) for name in cameras
+        resolved[name] = intr
+    poses = {name: _camera_pose(name, path) for name in intrinsics
              if (path := cfg.cameras.get(name, {}).get('calibration'))}
     fts = cfg.ft_sensor
     has_ft = fts.type != 'none'
     return BackendContext(
-        cfg, intrinsics, poses,
+        cfg, resolved, poses,
         ft_tare_q=np.deg2rad(fts.tare_q_deg) if has_ft and fts.tare_q_deg is not None else None,
         tool_mass_kg=fts.tool_mass_kg if has_ft else None,
         tool_com_m=np.asarray(fts.tool_com_m, dtype=float) if has_ft else None)
@@ -1129,7 +1126,7 @@ def _run_episodes(args, cfg: config_mod.RunConfig, prompt: str, run_name: str, r
     viewer = None
     try:
         viewer = _start_viewer(args, cameras, f'ur5vla run {run_name}')
-        backend.attach(_backend_context(cfg, cameras))
+        backend.attach(_backend_context(cfg, {name: cam.intrinsics() for name, cam in cameras.items()}))
         info = backend.connect()
         log.info('policy: %s', info)
         _connect_arm(cfg, arm)

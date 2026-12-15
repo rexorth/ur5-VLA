@@ -88,8 +88,6 @@ class HandleDetectorConfig:
 @dataclass
 class HandleCameraConfig:
     """One camera the handle is looked for in (policy.cameras.<name>; the name is the cameras config's)."""
-    # Its pose and intrinsics are the run config's: cameras.<name>.calibration and .intrinsics. A fixed
-    # camera's file marked `calibrated: false` is an estimate: log only (fuse: false).
     detector: dict[str, Any] = field(default_factory=dict)
     fuse: bool = True               # False: detect and log, but don't tell the policy
 

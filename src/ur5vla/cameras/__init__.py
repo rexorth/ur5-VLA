@@ -42,7 +42,7 @@ def build_camera(name: str, cfg: dict[str, Any]) -> CameraSource:
     params = dict(cfg)
     type_name = params.pop('type')
     rotate = params.pop('rotate', 0)
-    params.pop('calibration', None)     # the run's, not the driver's: see cli._backend_context
+    params.pop('calibration', None)
     params.pop('intrinsics', None)
     if type_name not in DRIVERS:
         raise ValueError(f'cameras.{name}: unknown type {type_name!r}; known: {sorted(DRIVERS)}')

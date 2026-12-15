@@ -44,16 +44,6 @@ OAK_BASE_640 = CameraIntrinsics(515.33, 514.68, 308.67, 239.00, 640, 480)
 INTRINSICS = {'wrist': D415_640, 'base': OAK_BASE_640}
 
 
-class OfflineCamera:
-    """Stands in for a started camera: all the context builder asks of one is its intrinsics."""
-
-    def __init__(self, intrinsics):
-        self._intrinsics = intrinsics
-
-    def intrinsics(self):
-        return self._intrinsics
-
-
 class ZeroPolicy:
     """Stands in for the network (--no-policy): every action zero, so only the inputs are exercised."""
     iter = -1
@@ -100,8 +90,7 @@ def main(argv=None) -> int:
             print(f'no frames in {folder}', file=sys.stderr)
             return 2
     backend = DoorBackend(**params)
-    cameras = {name: OfflineCamera(INTRINSICS.get(name)) for name in params['cameras']}
-    backend.attach(_backend_context(cfg, cameras))
+    backend.attach(_backend_context(cfg, {name: INTRINSICS.get(name) for name in params['cameras']}))
     if args.no_policy:          # connect() loads the checkpoint; stand in for it
         import ur5vla.policy.door as door_mod
         backend.cfg.checkpoint = __file__

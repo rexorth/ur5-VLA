@@ -24,7 +24,7 @@ cameras:
   base2: null
   # Where each camera is, for the policy: wrist is on the arm (hand-eye), base is fixed in the cell
   # (a sim-overlay ESTIMATE until an eye-to-hand calibration replaces it: the policy logs it only).
-  # Here, not in sections/cameras.yaml: the files are git-ignored and other cells don't have them.
+  # Here, not in sections/cameras.yaml: wrist_handeye.yaml is git-ignored, and a cell without it would fail at startup.
   wrist: {calibration: configs/calibration/wrist_handeye.yaml}
   base: {calibration: configs/calibration/base_overlay_estimate.yaml}
 

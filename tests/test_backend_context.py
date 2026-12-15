@@ -17,6 +17,7 @@ from ur5vla.policy import PolicyBackend, backend_class, build_backend
 from ur5vla.types import CameraIntrinsics, CameraPose
 
 BACKEND_SRC = '''
+from __future__ import annotations
 from dataclasses import dataclass
 from ur5vla.policy.base import PolicyBackend
 from ur5vla.types import PolicyInfo
@@ -91,14 +92,6 @@ T_BASE[:3, 3] = [1.0, 0.2, 0.5]
 TARE = [-19.0, -42.0, -91.0, -72.0, 93.0, -3.0]
 
 
-class Cam:
-    def __init__(self, intrinsics=None):
-        self._i = intrinsics
-
-    def intrinsics(self):
-        return self._i
-
-
 @pytest.fixture
 def files(tmp_path):
     return {'wrist': str(HandEye(T_WRIST, 'wrist').save(tmp_path / 'wrist.yaml')),
@@ -115,7 +108,7 @@ def cfg_with(cameras, ft=None):
 
 def test_calibration_files_become_camera_poses(files):
     cfg = cfg_with({'wrist': {'calibration': files['wrist']}, 'base': {'calibration': files['base']}})
-    ctx = _backend_context(cfg, {'wrist': Cam(), 'base': Cam()})
+    ctx = _backend_context(cfg, {'wrist': None, 'base': None})
     wrist, base = ctx.camera_poses['wrist'], ctx.camera_poses['base']
     assert wrist.on_arm and wrist.calibrated and wrist.T_base_cam is None
     np.testing.assert_allclose(wrist.T_flange_cam, T_WRIST)
@@ -126,19 +119,19 @@ def test_calibration_files_become_camera_poses(files):
 
 def test_a_camera_without_calibration_has_no_pose(files):
     cfg = cfg_with({'wrist': {'calibration': files['wrist']}, 'base': {}})
-    assert set(_backend_context(cfg, {'wrist': Cam(), 'base': Cam()}).camera_poses) == {'wrist'}
+    assert set(_backend_context(cfg, {'wrist': None, 'base': None}).camera_poses) == {'wrist'}
 
 
 def test_a_calibration_naming_another_camera_is_a_config_error(files):
     cfg = cfg_with({'base': {'calibration': files['wrist']}})
     with pytest.raises(ConfigError, match="calibrates camera 'wrist', not 'base'"):
-        _backend_context(cfg, {'base': Cam()})
+        _backend_context(cfg, {'base': None})
 
 
 def test_a_missing_calibration_file_is_a_config_error(tmp_path):
     cfg = cfg_with({'wrist': {'calibration': str(tmp_path / 'nope.yaml')}})
     with pytest.raises(ConfigError, match='cameras.wrist.calibration'):
-        _backend_context(cfg, {'wrist': Cam()})
+        _backend_context(cfg, {'wrist': None})
 
 
 def test_the_tare_arrives_in_radians_with_the_tool():
@@ -161,13 +154,13 @@ OVERRIDE = {'fx': 600.0, 'fy': 601.0, 'cx': 320.0, 'cy': 240.0, 'width': 640, 'h
 def test_the_intrinsics_override_is_used_only_when_the_driver_reports_none():
     cfg = cfg_with({'a': {'intrinsics': OVERRIDE}, 'b': {'intrinsics': OVERRIDE}})
     real = CameraIntrinsics(500.0, 500.0, 300.0, 200.0, 640, 480)
-    ctx = _backend_context(cfg, {'a': Cam(), 'b': Cam(real)})
+    ctx = _backend_context(cfg, {'a': None, 'b': real})
     assert ctx.intrinsics['a'] == CameraIntrinsics(600.0, 601.0, 320.0, 240.0, 640, 480)
     assert ctx.intrinsics['b'] is real
 
 
 def test_a_camera_with_no_intrinsics_anywhere_reports_none():
-    assert _backend_context(cfg_with({'a': {}}), {'a': Cam()}).intrinsics == {'a': None}
+    assert _backend_context(cfg_with({'a': {}}), {'a': None}).intrinsics == {'a': None}
 
 
 def test_the_driver_never_receives_calibration_or_intrinsics():

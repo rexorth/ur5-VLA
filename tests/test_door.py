@@ -302,16 +302,6 @@ class StubPolicy:
         return self.action
 
 
-class StubCamera:
-    """A started camera, as far as _backend_context asks: its intrinsics."""
-
-    def __init__(self, intrinsics):
-        self._intrinsics = intrinsics
-
-    def intrinsics(self):
-        return self._intrinsics
-
-
 @pytest.fixture
 def door(monkeypatch, tmp_path):
     pytest.importorskip('torch', reason='the door backend runs from a venv with torch (.venv-lerobot)')
@@ -329,8 +319,8 @@ def door(monkeypatch, tmp_path):
     params = {k: v for k, v in cfg.policy.items() if k != 'backend'}
     params.update(runtime=str(RUNTIME), checkpoint=str(ckpt), time_scale=1.0)   # whatever the live file's run speed
     b = door_mod.DoorBackend(**params)
-    b.attach(_backend_context(cfg, {'wrist': StubCamera(CameraIntrinsics(607.3008, 607.1533, 324.5818, 233.7083, 640, 480)),
-                                    'base': StubCamera(CameraIntrinsics(515.33, 514.68, 308.67, 239.0, 640, 480))}))
+    b.attach(_backend_context(cfg, {'wrist': CameraIntrinsics(607.3008, 607.1533, 324.5818, 233.7083, 640, 480),
+                                    'base': CameraIntrinsics(515.33, 514.68, 308.67, 239.0, 640, 480)}))
     info = b.connect()
     b.reset()
     return b, info
