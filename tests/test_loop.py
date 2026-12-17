@@ -723,3 +723,20 @@ def test_the_recorder_writes_a_value_json_cannot_as_text(tmp_path):
     rec.finish({'result': 'ok'})
     assert json.loads((rec.dir / META).read_text())['calibration'] == '/cal/wrist.yaml'
     assert [e['cameras'] for e in read_jsonl(rec.dir / EVENTS) if e['kind'] == 'note'] == ["{'wrist'}"]
+
+
+def test_an_end_the_log_cannot_write_still_ends_the_episode(tmp_path, monkeypatch):
+    write = EpisodeRecorder.log_event
+
+    def log_event(self, kind, **fields):
+        if kind == 'end':
+            raise OSError('disk full')
+        write(self, kind, **fields)
+
+    monkeypatch.setattr(EpisodeRecorder, 'log_event', log_event)
+    out = []
+    t = threading.Thread(target=lambda: out.append(run(tmp_path, {}, EndsMeasured(), seconds=5)), daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), 'the episode never ended'
+    assert (out[0][0].end_reason, out[0][0].detail['detail']) == ('policy_done', 'printer_pose_off')

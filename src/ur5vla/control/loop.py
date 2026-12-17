@@ -265,7 +265,10 @@ class ControlLoop:
             self._end_reason, self._end_detail = reason, detail or {}
         log.info('episode end: %s %s', reason, detail or '')
         if self._recorder is not None:
-            self._recorder.log_event('end', reason=reason, **(detail or {}))
+            try:        # the end must take effect, and its caller may be a stop in progress
+                self._recorder.log_event('end', reason=reason, **(detail or {}))
+            except Exception:
+                log.exception('could not log the episode end')
         self._done.set()
 
     # ---- execution thread ----

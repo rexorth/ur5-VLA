@@ -143,7 +143,7 @@ Coverage record:
 
 | File | sha256[:16] at the last confirmed sync | Covered |
 |---|---|---|
-| `src/ur5vla/control/loop.py` | `7a8634ac20236b8f` | `_exec_loop`, `_stop`, `_relax`, `_log_relaxed`, `_end`, `SOFT_VIOLATIONS`, `UNSENDABLE`, the shadow/compliance refusal in `__init__` |
+| `src/ur5vla/control/loop.py` | `e106352837895b32` | `_exec_loop`, `_stop`, `_relax`, `_log_relaxed`, `_end`, `SOFT_VIOLATIONS`, `UNSENDABLE`, the shadow/compliance refusal in `__init__` |
 | `src/ur5vla/robot/robotiq.py` | `5abcebc3d7140b6d` | `RobotiqGripper.command` |
 | `src/ur5vla/control/safety.py` | `6a8415a43a29f5b9` | `non_finite_target` only: the `SafetyLayer` stand-in calls it to decide when `invalid_target` is the only verdict. The other limits are stood in for |
 
@@ -155,7 +155,12 @@ sets a `_held` flag) and the `ActionChunk.t_start` rename; all five mutants were
 Moved forward on 2026-12-12, from commit `f832e15`, over the hold branch's reset of a target refused
 outside SERVO (P6 added) and two changes to the inference thread only: the wait for the arm to stop
 before a held observation, and `backend.chunk_refused()`. All six mutants were caught (P6's in 17,675
-runs), and `--ticks 4` passed in 477,534 runs. At this sync, 3 ticks give 41,498 runs. The check prints
+runs), and `--ticks 4` passed in 477,534 runs. At this sync, 3 ticks give 41,498 runs.
+Moved forward on 2026-12-16 on branch door-ctx, over `_end`, which now logs and swallows an exception
+from `log_event('end')` so the end still takes effect: before, `_done` was never set and the episode
+never ended. The check's recorder never raises, so `test_an_end_the_log_cannot_write_still_ends_the_episode`
+in `tests/test_loop.py` guards this. The inference thread's `PolicyDone` handler also passes the
+backend's `detail` on, as `measured`. All six mutants were caught, and 3 ticks passed in 41,498 runs. The check prints
 the current hashes first. If they differ from the table, or `git log -- src/ur5vla/control/loop.py`
 shows commits after the sync, re-read the changed code against the choice-point table. Move the
 hashes and sync commit forward only after confirming the check still describes the code.
