@@ -396,8 +396,9 @@ names and unit conversion; the server applies its own checkpoint's normalisation
 
 - **Interface.** `connect()` returns a `PolicyInfo` (chunk length, action spacing, which cameras the
   policy needs); `infer(observation)` returns an `ActionChunk`; `reset()` starts an episode;
-  `close()`. A backend with nothing more to give raises `PolicyDone`, which ends the episode as
-  `policy_done`. `chunk_refused()` follows an `infer()` whose chunk the loop refused (`late` or
+  `close()`. A backend with nothing more to give raises `PolicyDone(reason, detail)`, which ends the
+  episode as `policy_done`, with the reason as `detail` and the backend's `detail` dict (what it
+  measured) as `measured` in the end event and the episode's result. `chunk_refused()` follows an `infer()` whose chunk the loop refused (`late` or
   `reset`), so a backend that remembers its own output can forget it: the door policy puts back its
   last action, gripper command and chain target.
 - **The context.** `attach(ctx)` gets a `BackendContext`: the run's `cfg` and `intrinsics`, plus

@@ -22,7 +22,12 @@ ACTION_MODES = ('absolute', 'delta')
 
 
 class PolicyDone(Exception):
-    """Raised by infer() when a backend has nothing more to give (e.g. replay ran out)."""
+    """Raised by infer() when a backend has nothing more to give (e.g. replay ran out). The message is
+    the reason; `detail` is what the backend measured, saved with the episode's end as `measured`."""
+
+    def __init__(self, reason: str = '', detail: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.detail = detail or {}
 
 
 class PolicyBackend(ABC):

@@ -198,14 +198,14 @@ class EpisodeRecorder:
     # ---- internals ----
 
     def _write_line(self, f, record: dict[str, Any]) -> None:
-        line = json.dumps(_jsonable(record))
+        line = json.dumps(_jsonable(record), default=str)   # a backend's odd value: text, not a lost line
         with self._file_lock:
             if f is not None and not f.closed:
                 f.write(line + '\n')
                 f.flush()
 
     def _write_meta(self) -> None:
-        (self.dir / META).write_text(json.dumps(_jsonable(self._meta), indent=2))
+        (self.dir / META).write_text(json.dumps(_jsonable(self._meta), indent=2, default=str))
 
     def _poll_frames(self) -> None:
         last_seq: dict[str, int | None] = {name: None for name in self.cameras}

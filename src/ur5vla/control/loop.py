@@ -548,7 +548,8 @@ class ControlLoop:
                 chunk = self._call_backend(obs)
             except PolicyDone as exc:
                 if running.is_set():
-                    self._end('policy_done', {'detail': str(exc)})
+                    self._end('policy_done', {'detail': str(exc),
+                                              **({'measured': exc.detail} if exc.detail else {})})
                 return
             except Exception as exc:
                 if not running.is_set():
