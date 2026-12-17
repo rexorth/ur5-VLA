@@ -48,7 +48,7 @@ runs in-process (no server, about 2 ms per step).
    not been checked for these rotations. Base, shoulder and elbow are limited to the policy's
    simulated range plus 15 deg.
 3. **The printer pose, once per session.** See [Printer pose](#printer-pose) below. The yaml holds
-   the touch measurement of 2026-12-16. Measure it again whenever the printer may have moved: the
+   the last touch measurement (its comment has the date). Measure it again whenever the printer may have moved: the
    backend's start check ends the episode before any motion if the shut handle is not where this pose
    puts it.
 4. **The F/T calibration pose** is `ft_sensor.tare_q_deg` [0, -90, -90, -90, 90, 0]. The tool-weight
@@ -69,13 +69,13 @@ runs in-process (no server, about 2 ms per step).
      if it differs from the one the policy trained with.
    - The base OAK's pose, `configs/calibration/base_overlay_estimate.yaml`. This is the sim overlay's
      viewpoint, set by eye, and about 4 deg (over 10 cm at the handle) off on episode 8. So the base
-     camera has `fuse: false`: its detections are logged (`look.base`) but not given to the policy.
-     The backend refuses `fuse: true` with a file marked `calibrated: false`. An eye-to-hand calibration
-     must replace the file first. See [Base camera](#base-camera).
+     camera has `fuse: false`: its detections are logged (`looks.base`) but not given to the policy.
+     With `fuse: true` and a file marked `calibrated: false`, the backend warns and still only logs the
+     camera. An eye-to-hand calibration must replace the file first. See [Base camera](#base-camera).
 
    Intrinsics come from the cameras themselves. A camera that reports none (a dry run's synthetic
    one) takes `intrinsics: {fx, fy, cx, cy, width, height}` from its run-config entry. `connect`
-   refuses a policy camera with no calibration or no intrinsics, and names the key to add.
+   refuses a policy camera with no calibration or no intrinsics.
 
 ## Bring-up, in order
 
@@ -83,7 +83,7 @@ runs in-process (no server, about 2 ms per step).
 
 This step is RoboSimStudio's. Run `door_rl/test_real_replay.py` (the recorded real runs through the
 detector and estimator, against what ur5-VLA logged) and `door_rl/test_offline_baseline.py` there.
-`DEPLOY.md` section 0 lists the other tests. Nothing in ur5-VLA replays an episode.
+`DEPLOY.md` section 0 lists the other tests. Nothing in ur5-VLA replays an episode through the door backend.
 
 ### Step 1b: `policy-check` on the live sensors (read-only)
 
@@ -92,8 +92,7 @@ detector and estimator, against what ur5-VLA logged) and `door_rl/test_offline_b
 ```
 
 The arm connects receive-only and the gripper read-only, so nothing moves. This runs five steps on
-the live joints, gripper, Axia80 and D415. Nothing is executed, so the targets drift further from
-the arm with each step; that is expected.
+the live joints, gripper, Axia80 and D415. Nothing is executed, so each step starts from the measured joints (the check marks the arm held), not from the last target.
 
 To check the estimates by hand, add `--step` (it ignores `-n`):
 
@@ -108,7 +107,7 @@ for it. Type `q` then Enter to stop.
 2. Press Enter. The first observation takes the door as shut, as an episode does.
 3. Open the door by hand to a known angle, then press Enter again. Repeat at other angles.
 
-For each observation it prints the `info` keys one per line (the 69 inputs and the action show as
+For each observation it prints the `info` keys one per line (the 69 inputs show as
 their shape). The ones to read are `door_deg` (the door angle estimate), `door_band_deg`, `looks` (for
 each camera, the cyan blob it found: its pixels, its distance, how far its ray lands off the handle's
 circle, and whether it was taken or why it was rejected; the base camera is logged only), `checks` and
@@ -138,8 +137,10 @@ where the pose puts it.
 Check:
 - The targets are smooth and stay inside every box (a violation ends the episode, as it would live).
 - The handle is found from `printer_view`.
-- The contact wrench in free space is near zero at every wrist angle.
-- `f_peak` / `tau_peak` stay a few N / a few tenths of N m.
+- The contact wrench in free space is near zero at every wrist angle: inputs `x[21:27]` in the chunk's
+  `info` are the compensated wrench (force / 20 N, torque / 2 N m).
+- The window peaks, `x[27]` and `x[28]` (the largest force over 100 N and torque over 5 N m), stay small
+  (DEPLOY.md section 4).
 
 The arm doesn't follow its targets in shadow mode, so once they lead it by 0.3 rad the chain
 re-anchors to the measured joints (`reanchored` in the log). That is expected here.
@@ -162,7 +163,7 @@ speed, plus up to 1.5 s of start check).
 
 ### Step 4: the door
 
-`time_scale: 1` (and `control.max_episode_s: 56`), supervised, the e-stop in hand. Everything is logged.
+`time_scale: 1` (and `control.max_episode_s: 57`), supervised, the e-stop in hand. Everything is logged.
 
 ## What stops an episode
 
@@ -174,9 +175,9 @@ sections 8, 9 and 15):
 |---|---|
 | `force` / `torque` | ur5-VLA's: the raw reading's norm, tool weight included: 100 N / 5 N m (`safety.ft_limit_n`, `ft_limit_nm`). `configs/door.yaml` sets no `contact_limit_n/_nm` |
 | `clearance` | The backend's guard, which ur5-VLA's safety layer runs on the measured joints and every target, every tick. The flange, D415, wrist, mid-forearm or elbow within `clearance_m` (2 cm) of the printer's case, AMS or door glass. The door may be anywhere within `guard_rate_deg_s` (50 deg/s) x the time since it was last seen of that angle, from 0 to 120 deg; the check takes the worst of that band |
-| `printer_pose_off`, `handle_not_seen` | The start check, before any motion: the shut handle is more than 25 mm from where `printer:` puts it, or no camera saw it within 1.5 s |
+| `printer_pose_off`, `handle_not_seen` | The start check, before any motion: the shut handle is more than 25 mm from where `printer:` puts it, or no fused camera saw it within 1.5 s |
 | `released` | Once the confirmed door angle has reached 90 deg: the gripper is open, the door is at 85 deg or more and the fingertip is 10 cm out past the door's outermost point. The expected end |
-| `release_late` | 3 s after the door first reached 90 deg, if `released` never fired (the backstop) |
+| `release_late` | 3 s of policy time after the door first reached 90 deg, if `released` never fired (the backstop) |
 | `timeout` | 55 s of policy time (`timeout_s`), counted from the first policy step |
 
 The confirmed door angle is the lowest of the last two accepted sightings from different frames, so one
@@ -212,7 +213,7 @@ ur5vla calibrate-basecam -c configs/door.yaml -p configs/policy/door_rl.yaml --t
        fuse: true
    ```
 4. Run `policy-check` ([step 1b](#step-1b-policy-check-on-the-live-sensors-read-only)) and watch
-   `look.base`: the shut handle should show under 20 mm off the circle. Only then run with the camera fused.
+   `looks.base`: the shut handle should show under 20 mm off the circle. Only then run with the camera fused.
 
 Redo it whenever the OAK or its mount is touched. Do not fuse on a calibration the command refused.
 
@@ -224,8 +225,7 @@ handle. `printer:` in `configs/policy/door_rl.yaml` holds the origin's x and y a
 
 Measure the frame once per session, before any real run. The policy trained with the printer anywhere
 within 4 cm and 6 deg of nominal, but it was always told where the printer was. A wrong `printer:` is
-therefore a wrong input, even when the real printer is inside that range. The start check catches an
-error beyond 25 mm.
+therefore a wrong input, even when the real printer is inside that range. The start check ends the episode when the shut handle reads more than 25 mm from where `printer:` puts it. With the 13-17 mm bias seen on real runs, that catches a pose error of about 8 to 42 mm depending on its direction (DEPLOY.md section 15). It catches gross errors only; it does not replace measuring.
 
 ### Measure it by touch
 
@@ -399,7 +399,7 @@ Each episode directory holds the usual `ticks.npz`, `chunks.jsonl`, `events.json
 `door_band_deg`, `handle_live`, `looks` (per camera with a new frame: the blob, its ray hit, how far off
 the circle, whether it was accepted and fused, and why not), `checks`, `held`, `reanchored` and `step`.
 During the start check each hold chunk has `hold: true`, `held_steps`, `looks`, `checks` and `door_deg`.
-`DEPLOY.md` has the current list.
+`DoorBackend.infer` in `door_backend.py` is the source.
 
 `ticks.npz` also gains `ft_min` / `ft_max`: each tick's per-axis extremes of the 2 ms bins.
 `meta.json` records what the backend reports on connect. When the backend ends the episode, the

@@ -315,7 +315,7 @@ An ID of `null` takes the first device of that type, which is fine with one of e
 camera placement before recording demos and keep them for deployment: the model expects the view
 it was trained on.
 
-**Where is it?** A policy backend that needs a camera's pose reads `calibration:` under the camera:
+**Where is it?** The CLI reads `calibration:` under the camera and gives the backend a `CameraPose` in `BackendContext.camera_poses`:
 the path of its hand-eye file (a camera on the arm) or fixed-camera file (a camera in the cell).
 `intrinsics: {fx, fy, cx, cy, width, height}` is used only when the driver reports none, as a dry
 run's synthetic camera does. Neither key reaches the driver. A calibration naming another camera, or
@@ -741,11 +741,11 @@ simulation a spread of 8 mm went with the camera ~9 mm out).
 <a id="check-3"></a>**Check: the shut handle.** With `-p`, the command projects the model's shut handle
 (from the policy file's `printer:`) into the base image and compares it with the cyan blob the door
 backend's detector finds nearest, in pixels and in mm off the handle circle, for the new calibration
-and for the one the policy file uses now (today's estimate puts it about 137 mm off). The new one
+and for the one the run config's `cameras.base.calibration` names now (today's estimate puts it about 137 mm off). The new one
 should be within a few pixels and under 20 mm. The printer pose in the policy file must be the
 measured one ([Printer pose](door-policy.md#printer-pose)), or this check measures the pose error.
 
-It then prints the lines to put in `configs/policy/door_rl.yaml` under `cameras.base`; it edits no
+It then prints the `calibration:` line for `configs/door.yaml` and the `fuse: true` line for the policy file; it edits no
 existing file.
 
 ---

@@ -11,7 +11,7 @@ gives it the hardware layer. RoboSimStudio holds the offline replay tests (`door
 
 - `door-live-dry` runs a door episode in the live control loop with the arm, gripper and F/T sensor
   simulated and synthetic cameras.
-- `door-start-check` is the backend's printer-pose check: it ends the episode before any motion.
+- `door-start-check` is the backend's printer-pose check: it holds the arm until it judges the shut handle, and ends the episode before any motion when it is off or unseen.
 - `door-shadow` runs the same episode with `--shadow`, which sends nothing to the arm.
 - `door-guard` stops the arm when it would come within `clearance_m` of the printer.
 
@@ -44,21 +44,7 @@ Preconditions:
 
 ## Gotchas
 
-- **A `step` or `tcp_speed` stop in the first second means the chunk timing has regressed.** Until
-  2026-12-11 the door backend set each chunk's start (`ActionChunk.t_start`, then named `t_obs`) to the
-  observation's time. The chunk is merged
-  ~10-15 ms later, once the policy has run, and the merge drops that part of the step, so one tick
-  made it up at 1.6-4.5x the policy's speed. Every live dry episode stopped within 0.3 s, on `step`
-  (wrist 3 at 160-354 deg/s against 143) or `tcp_speed` (0.51-0.61 m/s against 0.5).
-  `crossfade_steps: 1` did not help.
-
-  The door backend now stamps the chunk when inference finishes (`self.now()`), so each step starts
-  when it lands, as in training. On 2026-12-11, 6 of 6 dry runs (3 x update 15900, 3 x update 21900) ran to the 8 s timeout:
-  - observations every 102-105 ms;
-  - peak per-tick speed 1.01-1.12x what each chunk asked;
-  - 15900, blind, peaked at 128 deg/s and 0.44 m/s, close to the limits; 21900 at 74 deg/s and 0.34 m/s.
-
-  A chunk whose observation came before a hold is refused (`refused: reset` in `chunks.jsonl`), and
+- A chunk whose observation came before a hold is refused (`refused: reset` in `chunks.jsonl`), and
   observations carry `held` until a chunk from after the hold is accepted. Before that rule, one inference slower than ~0.2 s let the stale
   chunk resume the arm and stopped it on `step` (272-425 deg/s). `test_a_chunk_from_before_a_hold_never_resumes_the_arm`
   in `tests/test_loop.py` guards it.
@@ -68,8 +54,8 @@ Preconditions:
   the clearance guard or the finish rules. A camera that sees the handle is needed for those.
 - Synthetic frames never contain the handle, so the live dry run cannot show detection or success.
   RoboSimStudio's replay tests prove detection.
-- The door backend needs `.venv-lerobot` (CPU torch). In `.venv` it fails on import.
-- Synthetic cameras report no intrinsics: `door_rl_dry.yaml` adds the D415's and the OAK's. Without
-  them `connect` raises `camera 'wrist' reports no intrinsics`.
+- The door backend needs `.venv-lerobot` (CPU torch). In `.venv` it fails at connect: `the door checkpoint is a torch file: run from a venv with torch`.
+- Synthetic cameras report no intrinsics: `door_dry.yaml` gives each camera `intrinsics:` (the D415's and the OAK's). Without
+  them `connect` raises `camera 'wrist': BackendContext.intrinsics has none for it`.
 - `door.yaml`'s real cameras cannot be overridden in one file (the merge keeps their device keys);
   that is why `door_nocams.yaml` removes them first.

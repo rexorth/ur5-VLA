@@ -409,7 +409,7 @@ names and unit conversion; the server applies its own checkpoint's normalisation
   config: each camera's `calibration:` file and optional `intrinsics:` (used only when the driver
   reports none), and the `ft_sensor` block.
   The printer-door policy is such a backend. It lives in RoboSimStudio (`door_backend.py`), and
-  `configs/policy/door_rl.yaml` loads it by file path, so nothing of the door is in this package.
+  `configs/policy/door_rl.yaml` loads it by file path, so the door's detector, estimate, finish rules and guard are not in this package (the printer-pose and base-camera commands are).
 - **One output form.** Every `ActionChunk` holds absolute joint targets in radians (H×6), a gripper
   value per step (0 open … 1 closed), the step spacing `dt`, and `t_start`, when step 0 is due:
   the time of the observation it answers, or for the door policy, whose steps run on from its last

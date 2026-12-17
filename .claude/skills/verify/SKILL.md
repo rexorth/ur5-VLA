@@ -48,12 +48,12 @@ E=$($V new <short-name>)        # e.g. E=$($V new door-step)
 It creates `runs/verify/<stamp>-<name>/` (git-ignored), holding:
 - `dry.yaml`: `configs/dry_run.yaml`, recording into `$E`;
 - `door_nocams.yaml` + `door_dry.yaml`: `configs/door.yaml` with its real cameras swapped for
-  synthetic ones, dry run on, recording into `$E`;
-- `door_rl_dry.yaml`: a copy of `configs/policy/door_rl.yaml` (its `backend:` is RoboSimStudio's `door_backend.py`). The synthetic cameras in `door_dry.yaml` carry each real camera's `calibration:` and `intrinsics:` (synthetic cameras report
+  synthetic ones, dry run on, recording into `$E`. The synthetic cameras in `door_dry.yaml` carry each real camera's `calibration:` and `intrinsics:` (synthetic cameras report
   none);
+- `door_rl_dry.yaml`: a copy of `configs/policy/door_rl.yaml` (its `backend:` is RoboSimStudio's `door_backend.py`);
 - `git_head.txt`, `git_status.txt`: the build under test.
 
-The configs are generated from the live files each time, so they track edits to `door.yaml` and
+The configs are generated from the live files each time, so they track edits to `door.yaml`, except the cameras' `calibration:` and `intrinsics:`, which `ur5v new` sets, and
 `door_rl.yaml`. Ready means `$V new` printed the path.
 
 ## Drive

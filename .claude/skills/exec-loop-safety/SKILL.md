@@ -156,7 +156,7 @@ Moved forward on 2026-12-12, from commit `f832e15`, over the hold branch's reset
 outside SERVO (P6 added) and two changes to the inference thread only: the wait for the arm to stop
 before a held observation, and `backend.chunk_refused()`. All six mutants were caught (P6's in 17,675
 runs), and `--ticks 4` passed in 477,534 runs. At this sync, 3 ticks give 41,498 runs.
-Moved forward on 2026-12-16 on branch door-ctx, over `_end`, which now logs and swallows an exception
+Moved forward on 2026-12-16 from commit `28b2402`, over `_end`, which now logs and swallows an exception
 from `log_event('end')` so the end still takes effect: before, `_done` was never set and the episode
 never ended. The check's recorder never raises, so `test_an_end_the_log_cannot_write_still_ends_the_episode`
 in `tests/test_loop.py` guards this. The inference thread's `PolicyDone` handler also passes the
@@ -169,7 +169,7 @@ hashes and sync commit forward only after confirming the check still describes t
 
 - The inference thread (`_infer_steps`), the watchdog arithmetic and chunk timing. The 2026-12-10
   door finding, each merged chunk resuming ~10-15 ms along its trajectory and doubling the per-tick
-  speed, was numeric timing outside this model. It was fixed on 2026-12-11 in `door.py`; see the
+  speed, was numeric timing outside this model. It was fixed on 2026-12-11 in the door backend (now RoboSimStudio's DoorBackend); see the
   `verify` skill's door feature. So is the inference thread's refusal of a chunk whose observation
   came before a hold (`ChunkBuffer.merge(..., since)`); `tests/test_loop.py` guards it. So are the
   wait for the arm to stop before an observation that carries `held`, with the hold point moved to
