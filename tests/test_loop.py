@@ -1,7 +1,9 @@
 """The whole loop on the simulated arm: threads, holds, stops, recording and replay."""
 
+import json
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,8 +15,8 @@ from ur5vla.control import ControlLoop, Mode
 from ur5vla.control.loop import SOFT_VIOLATIONS, STOPPED_QD_RAD_S, UNSENDABLE
 from ur5vla.control.safety import Violation
 from ur5vla.policy import build_backend
-from ur5vla.policy.base import PolicyBackend
-from ur5vla.recording import CAMERAS, CHUNKS, EVENTS, TICKS, EpisodeRecorder, read_index, read_jsonl
+from ur5vla.policy.base import PolicyBackend, PolicyDone
+from ur5vla.recording import CAMERAS, CHUNKS, EVENTS, META, TICKS, EpisodeRecorder, read_index, read_jsonl
 from ur5vla.robot import NoGripper, SimArm
 from ur5vla.types import ActionChunk, Frame, PolicyInfo
 
@@ -689,3 +691,53 @@ def test_a_nan_chunk_does_not_block_the_chunks_after_it(tmp_path, on_violation):
     result, _, arm = run(tmp_path, {}, NanFirstChunk(), on_violation=on_violation, seconds=1.0)
     assert result.end_reason == 'timeout', result
     assert arm.n_servo > 0
+
+
+class EndsMeasured(HoldBackend):
+    """Stops at its third call with what it measured, one value of which JSON cannot write."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def infer(self, obs):
+        self.calls += 1
+        if self.calls == 3:
+            raise PolicyDone('printer_pose_off', {'offset_m': 0.031, 'looks': [{'camera': 'wrist', 'px': 412}],
+                                                  'source': Path('/cal/wrist.yaml')})
+        return super().infer(obs)
+
+
+def test_a_stop_saves_what_the_backend_measured(tmp_path):
+    result, ep, _ = run(tmp_path, {}, EndsMeasured(), seconds=5)
+    measured = {'offset_m': 0.031, 'looks': [{'camera': 'wrist', 'px': 412}], 'source': Path('/cal/wrist.yaml')}
+    assert (result.end_reason, result.detail) == ('policy_done', {'detail': 'printer_pose_off', 'measured': measured})
+    end = [e for e in read_jsonl(ep / EVENTS) if e['kind'] == 'end']
+    assert end[-1]['measured'] == {**measured, 'source': '/cal/wrist.yaml'}
+
+
+def test_the_recorder_writes_a_value_json_cannot_as_text(tmp_path):
+    rec = EpisodeRecorder(tmp_path / 'ep', {}, config_mod.parse({'robot': {'dry_run': True}}).logging)
+    rec.start({'calibration': Path('/cal/wrist.yaml')})
+    rec.log_event('note', cameras={'wrist'}, seen=np.bool_(False))
+    rec.finish({'result': 'ok'})
+    assert json.loads((rec.dir / META).read_text())['calibration'] == '/cal/wrist.yaml'
+    assert [e['cameras'] for e in read_jsonl(rec.dir / EVENTS) if e['kind'] == 'note'] == ["{'wrist'}"]
+    assert [e['seen'] for e in read_jsonl(rec.dir / EVENTS) if e['kind'] == 'note'] == [False]
+
+
+def test_an_end_the_log_cannot_write_still_ends_the_episode(tmp_path, monkeypatch):
+    write = EpisodeRecorder.log_event
+
+    def log_event(self, kind, **fields):
+        if kind == 'end':
+            raise OSError('disk full')
+        write(self, kind, **fields)
+
+    monkeypatch.setattr(EpisodeRecorder, 'log_event', log_event)
+    out = []
+    t = threading.Thread(target=lambda: out.append(run(tmp_path, {}, EndsMeasured(), seconds=5)), daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), 'the episode never ended'
+    assert (out[0][0].end_reason, out[0][0].detail['detail']) == ('policy_done', 'printer_pose_off')

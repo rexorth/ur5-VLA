@@ -1,6 +1,6 @@
 # The cell set up for the PRINTER-DOOR policy: a reinforcement-learning policy trained in RoboSimStudio
-# (examples/10_ur5_cell/door_rl) that opens the 3D printer's door. Policy file:
-# configs/policy/door_rl.yaml. Runbook: docs/door-policy.md.
+# (examples/10_ur5_cell/door_rl) that opens the 3D printer's door, run by RoboSimStudio's own DoorBackend.
+# Policy file: configs/policy/door_rl.yaml. Runbook: docs/door-policy.md.
 #
 #   .venv-lerobot/bin/ur5vla run -c configs/door.yaml -p configs/policy/door_rl.yaml --start printer_view --shadow
 #
@@ -22,6 +22,11 @@ cameras:
   # The policy reads only the wrist D415's colour image (no depth: unreliable on the door glass).
   # The base OAK is still recorded, for review. Only ONE OAK (two brown out the current USB hubs).
   base2: null
+  # Where each camera is, for the policy: wrist is on the arm (hand-eye), base is fixed in the cell
+  # (a sim-overlay ESTIMATE until an eye-to-hand calibration replaces it: the policy logs it only).
+  # Here, not in sections/cameras.yaml: wrist_handeye.yaml is git-ignored, and a cell without it would fail at startup.
+  wrist: {calibration: configs/calibration/wrist_handeye.yaml}
+  base: {calibration: configs/calibration/base_overlay_estimate.yaml}
 
 robot:
   # The policy trained on a rigid arm. The policy file also sets `compliance: false`.

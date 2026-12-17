@@ -8,6 +8,10 @@ on its side or upside down. It turns each frame before anything sees it: the con
 recorder, the policy and the viewer. The driver's width/height stay the sensor's, so 90 and 270
 give frames `width` tall and `height` wide.
 
+A camera's entry may also carry `calibration: <path>` (its hand-eye or fixed-camera file) and
+`intrinsics: {fx, fy, cx, cy, width, height}` (used only when the driver reports none). They are
+for the policy backend's context and never reach the driver.
+
 The real cameras take image settings too: a fixed focus (autofocus never runs), automatic exposure
 and white balance within limits, or fixed ones. See oak.py, realsense.py and uvc.py.
 """
@@ -38,6 +42,8 @@ def build_camera(name: str, cfg: dict[str, Any]) -> CameraSource:
     params = dict(cfg)
     type_name = params.pop('type')
     rotate = params.pop('rotate', 0)
+    params.pop('calibration', None)
+    params.pop('intrinsics', None)
     if type_name not in DRIVERS:
         raise ValueError(f'cameras.{name}: unknown type {type_name!r}; known: {sorted(DRIVERS)}')
     module, cls = DRIVERS[type_name].split(':')

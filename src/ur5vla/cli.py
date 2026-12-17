@@ -7,7 +7,7 @@
     ur5vla probe-table  -c configs/cell.yaml [--table-z M]   lower the closed gripper onto the table, measure its length
     ur5vla policy-check -c configs/cell.yaml -p configs/policy/openpi.yaml   query, no motion
     ur5vla policy-check -c configs/door.yaml -p configs/policy/door_rl.yaml --step
-                                                 one observation per Enter, with the door estimates
+                                                 one observation per Enter, with what the backend logged
     ur5vla run          -c configs/cell.yaml -p configs/policy/openpi.yaml --prompt "..."
 
 Demonstrations:
@@ -60,7 +60,7 @@ from .keys import KeyListener
 from .policy import BackendContext, PolicyDone, backend_class, build_backend
 from .perception.cube import CubeError
 from .perception import basecam
-from .perception.handeye import CalibrationError
+from .perception.handeye import CalibrationError, HandEye, load_camera_pose
 from .perception.tags import TagError
 from .recording import EpisodeRecorder
 from .skills.pickplace import SkillError
@@ -68,7 +68,7 @@ from .robot import ArmError, RobotNotReady, make_arm, make_ft_sensor, make_gripp
 from .robot.io import LEGEND as IO_LEGEND, SETTABLE_HELP as IO_SETTABLE, parse_setting
 from .robot.ft_sensor import ToolWeight
 from .robot.kinematics import fk, tool_point
-from .types import ROBOT_MODES, SAFETY_MODES
+from .types import ROBOT_MODES, SAFETY_MODES, CameraIntrinsics, CameraPose
 
 log = logging.getLogger('ur5vla')
 
@@ -976,11 +976,10 @@ def cmd_policy_check(args) -> int:
     try:
         gripper.connect(read_only=True)
         ft.connect()
-        backend.attach(_backend_context(cfg, cameras))
+        backend.attach(_backend_context(cfg, {name: cam.intrinsics() for name, cam in cameras.items()}))
         info = backend.connect()
         print(f'connected: {info}')
         loop = ControlLoop(cfg, arm, gripper, cameras, backend, info, ft)
-        door = cfg.policy['backend'] == 'door'
         if args.step:
             print('Enter: take an observation.  q then Enter: quit.')
         for i in range(sys.maxsize if args.step else args.n):
@@ -1002,8 +1001,8 @@ def cmd_policy_check(args) -> int:
             print(f'[{i}] {dt * 1000:7.1f} ms  H={len(chunk.q_targets)} dt={chunk.dt:.4f}  '
                   f'|step0 - q| max {dev[0].max():6.2f} deg  |chunk - q| max {dev.max():6.2f} deg  '
                   f'gripper {chunk.gripper.min():.2f}..{chunk.gripper.max():.2f}')
-            if door:
-                for line in door_estimates(backend, obs, chunk.info):
+            if args.step:
+                for line in _info_lines(chunk.info):
                     print('     ' + line)
     finally:
         with _ignore_sigint('ur5vla policy-check cleanup'):
@@ -1025,47 +1024,59 @@ def _quit_typed() -> bool:
         return True
 
 
-def door_estimates(backend, obs, info: dict) -> list[str]:
-    """What the door backend made of one observation: the door, the handle, each camera's look, the F/T
-    reading without the tool's weight, and the arm's clearance to the printer as its guard computes it."""
-    lo, hi = info['door_band_deg']
-    age = info['handle_age_s']
-    seen = ('not seen yet, so the shut door from the printer: line' if age is None
-            else f'last seen {age:.2f} s before')
-    lines = [f"door {info['door_deg']:5.1f} deg, may be {lo:.1f} to {hi:.1f} by now.  "
-             f"handle ({', '.join(f'{v:.4f}' for v in info['handle_live'])}) m, {seen}"]
-    for name in backend.eyes:
-        look = info['look'].get(name)
-        if look is None:
-            text = 'no new frame'
-        elif not look['found']:
-            text = 'no cyan blob'
-        else:
-            text = f"{look['pixels']} px at ({look['u']:.0f}, {look['v']:.0f})"
-            if 'off_circle_m' in look:
-                text += (f", {look['range_m']:.2f} m away, {look['off_circle_m'] * 1000:.1f} mm off the "
-                         f"handle's circle")
-            if not look['accepted']:
-                text += f": rejected, {look['why']}"
-            else:
-                text += ': taken' if look['fused'] else ': accepted, logged only (fuse: false)'
-        lines.append(f'{name}: {text}')
-    w = np.asarray(info['wrench'])
-    lines.append(f"F/T without the tool's weight: F ({', '.join(f'{v:+.1f}' for v in w[:3])}) N, "
-                 f"|F| {np.linalg.norm(w[:3]):.1f} N; torque ({', '.join(f'{v:+.2f}' for v in w[3:])}) N m, "
-                 f"|torque| {np.linalg.norm(w[3:]):.2f} N m; peaks {info['f_peak']:.1f} N, "
-                 f"{info['tau_peak']:.2f} N m")
-    limit = backend.cfg.clearance_m
-    guard = '' if limit is None else f' (the guard stops under {limit * 1000:.0f} mm)'
-    lines.append(f"gripper closure {info['closure']:.2f}.  arm to printer "
-                 f"{backend.clearance(obs.q, lo, hi) * 1000:.0f} mm{guard}.  "
-                 f"joints ({', '.join(f'{v:.1f}' for v in np.degrees(obs.q))}) deg")
-    return lines
+def _info_lines(info: dict) -> list[str]:
+    """What a backend put in chunk.info, one `key: value` line each. Arrays of more than 8 numbers
+    (the door policy's 69 inputs) are summarised by their shape."""
+    def show(v):
+        if isinstance(v, np.ndarray):
+            return f'array {v.shape}' if v.size > 8 else show(v.tolist())
+        if isinstance(v, float):
+            return f'{v:.4g}'
+        if isinstance(v, dict):
+            return '{' + ', '.join(f'{k}: {show(x)}' for k, x in v.items()) + '}'
+        if isinstance(v, (list, tuple)):
+            return '[' + ', '.join(show(x) for x in v) + ']'
+        return str(v)
+    return [f'{k}: {show(v)}' for k, v in (info or {}).items()]
 
 
-def _backend_context(cfg: config_mod.RunConfig, cameras: dict[str, CameraSource]) -> BackendContext:
-    """What PolicyBackend.attach() gets: the config, and each started camera's intrinsics."""
-    return BackendContext(cfg, {name: cam.intrinsics() for name, cam in cameras.items()})
+def _camera_pose(name: str, path: str) -> CameraPose:
+    try:
+        pose = load_camera_pose(path)
+    except CalibrationError as exc:
+        raise config_mod.ConfigError(f'cameras.{name}.calibration: {exc}') from exc
+    if pose.camera and pose.camera != name:
+        raise config_mod.ConfigError(f'cameras.{name}.calibration: {path} calibrates camera '
+                                     f'{pose.camera!r}, not {name!r}')
+    if isinstance(pose, HandEye):
+        return CameraPose(T_flange_cam=pose.T_flange_cam, source=str(path))
+    return CameraPose(T_base_cam=pose.T_base_cam, calibrated=pose.calibrated, source=str(path))
+
+
+def _backend_context(cfg: config_mod.RunConfig, intrinsics: dict[str, CameraIntrinsics | None]
+                     ) -> BackendContext:
+    """What PolicyBackend.attach() gets; a camera's intrinsics are the driver's, else cameras.<name>.intrinsics."""
+    resolved = {}
+    for name, intr in intrinsics.items():
+        override = cfg.cameras.get(name, {}).get('intrinsics')
+        if intr is None and override is not None:
+            try:
+                intr = CameraIntrinsics(float(override['fx']), float(override['fy']), float(override['cx']),
+                                        float(override['cy']), int(override.get('width', 640)),
+                                        int(override.get('height', 480)))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise config_mod.ConfigError(f'cameras.{name}.intrinsics needs fx, fy, cx, cy (and '
+                                             f'width, height): {exc!r}') from exc
+        resolved[name] = intr
+    poses = {name: _camera_pose(name, path) for name in intrinsics
+             if (path := cfg.cameras.get(name, {}).get('calibration'))}
+    fts = cfg.ft_sensor
+    has_ft = fts.type != 'none'
+    return BackendContext(
+        cfg, resolved, poses,
+        ft_tare_q=np.deg2rad(fts.tare_q_deg) if has_ft and fts.tare_q_deg is not None else None,
+        tool_mass_kg=fts.tool_mass_kg if has_ft else None,
+        tool_com_m=np.asarray(fts.tool_com_m, dtype=float) if has_ft else None)
 
 
 def cmd_run(args) -> int:
@@ -1092,7 +1103,7 @@ def _run_episodes(args, cfg: config_mod.RunConfig, prompt: str, run_name: str, r
     viewer = None
     try:
         viewer = _start_viewer(args, cameras, f'ur5vla run {run_name}')
-        backend.attach(_backend_context(cfg, cameras))
+        backend.attach(_backend_context(cfg, {name: cam.intrinsics() for name, cam in cameras.items()}))
         info = backend.connect()
         log.info('policy: %s', info)
         _connect_arm(cfg, arm)
@@ -2145,30 +2156,50 @@ when YOU move it, in freedrive.
 keys: [Enter] capture a view  [u] undo  [d] done  [q] quit without saving"""
 
 
+def _door_module_or_none(cfg: config_mod.RunConfig):
+    """The module the policy file's `backend:` loads, when it has the door backend's `RT`, else None."""
+    name = (cfg.policy or {}).get('backend')
+    if not name:
+        return None
+    try:
+        module = sys.modules[backend_class(name).__module__]
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    return module if hasattr(module, 'RT') else None
+
+
+def _door_module(cfg: config_mod.RunConfig, command: str):
+    """RoboSimStudio's door_backend.py, as the policy file loads it: its `RT` (the runtime), `DetectorConfig`,
+    `find_blobs` and `ray_from`, for a command that needs the printer model."""
+    module = _door_module_or_none(cfg)
+    if module is None:
+        raise SystemExit(f"{command} needs the door backend's printer model: pass the policy file whose "
+                         f"backend: is RoboSimStudio's door_backend.py, -p configs/policy/door_rl.yaml")
+    return module
+
+
 def _basecam_handle_check(cfg: config_mod.RunConfig, camera: str, fit, rgb, intr) -> None:
     """The shut-handle check, with the policy file's printer pose and the camera's detector, for the new
-    calibration and, to compare, for the one the policy file uses now."""
+    calibration and, to compare, for the one the run config's cameras.<name>.calibration names now."""
     from .config import from_dict
-    from .perception.handeye import load_camera_pose
-    from .policy.door import DoorBackend, HandleDetectorConfig, load_runtime
+    door = _door_module(cfg, 'calibrate-basecam')
     policy = cfg.policy or {}
     p = policy['printer']
-    rt = load_runtime(policy['runtime'])
-    printer = rt.PrinterPose.from_measured(float(p['x']), float(p['y']), math.radians(p['yaw_deg']),
+    printer = door.RT.PrinterPose.from_measured(float(p['x']), float(p['y']), math.radians(p['yaw_deg']),
                                            **({'z': float(p['z'])} if 'z' in p else {}))
     eye = (policy.get('cameras') or {}).get(camera) or {}
-    detector = from_dict(HandleDetectorConfig, eye.get('detector') or {}, f'policy.cameras.{camera}.detector')
+    detector = from_dict(door.DetectorConfig, eye.get('detector') or {}, f'policy.cameras.{camera}.detector')
     print('\nshut-handle check (the model\'s shut handle against the cyan blob the door backend finds):')
     poses = [('this calibration', fit.T_base_cam)]
-    if eye.get('calibration'):
+    current = cfg.cameras.get(camera, {}).get('calibration')
+    if current:
         try:
-            poses.append((f'now in the policy file ({eye["calibration"]})',
-                          load_camera_pose(eye['calibration']).T_base_cam))
+            poses.append((f'now in the run config ({current})', load_camera_pose(current).T_base_cam))
         except (CalibrationError, AttributeError) as exc:
             print(f'  (cannot compare with the current file: {exc})')
     for what, T in poses:
-        print(f'  {what}: ' + basecam.check_shut_handle(rgb, T, intr, printer, detector,
-                                                         DoorBackend.ray_from).summary())
+        print(f'  {what}: ' + basecam.check_shut_handle(rgb, T, intr, printer, detector, door.find_blobs,
+                                                         door.ray_from).summary())
 
 
 def cmd_calibrate_basecam(args) -> int:
@@ -2178,7 +2209,7 @@ def cmd_calibrate_basecam(args) -> int:
         print(f'{out} already exists: pass --force to replace it, or --out for another file',
               file=sys.stderr)
         return 1
-    has_handle_model = 'runtime' in (cfg.policy or {}) and 'printer' in (cfg.policy or {})
+    has_handle_model = _door_module_or_none(cfg) is not None and 'printer' in (cfg.policy or {})
     handle_rgb = None
     if args.record:
         captures, layout, intr, camera, handle_image = basecam.load_record(args.record)
@@ -2229,9 +2260,10 @@ def cmd_calibrate_basecam(args) -> int:
         return 1
     path = fit.fixed_camera(camera, note).save(out)
     print(f'written: {path}')
-    print(f'\nto use it, in the policy file under cameras.{camera}:\n'
-          f'    calibration: {path}\n    fuse: true\n    detector: {{max_off_circle_m: 0.02}}   '
-          f'# keep the other detector keys; this tightens 0.20')
+    print(f'\nto use it, in the run config under cameras.{camera}:\n'
+          f'    calibration: {path}\n'
+          f'and in the policy file under cameras.{camera}:\n'
+          f'    fuse: true')
     return 0
 
 
@@ -2888,12 +2920,8 @@ def _locate_report(cfg, rt, touches, touches_q, tip_m: float, tip_source: str,
 
 
 def cmd_locate_printer(args) -> int:
-    from .policy.door import load_runtime
     cfg = _load(args)
-    if 'runtime' not in (cfg.policy or {}):
-        raise SystemExit('locate-printer needs the door policy file for its printer model: '
-                         '-p configs/policy/door_rl.yaml')
-    rt = load_runtime(cfg.policy['runtime'])
+    rt = _door_module(cfg, 'locate-printer').RT
     touches = printer_pose.touch_model(rt)
     if args.record:
         touches_q, saved = printer_pose.load_record(args.record)
@@ -2992,11 +3020,7 @@ def cmd_tag_printer(args) -> int:
         if args.tag_size is None:
             raise SystemExit("tag-printer register needs --tag-size: the tag's BLACK square edge in metres, "
                              'measured (a wrong size scales every pose it gives)')
-        if 'runtime' not in (cfg.policy or {}):
-            raise SystemExit("tag-printer register needs the door policy file for the printer's "
-                             'table height: -p configs/policy/door_rl.yaml')
-        from .policy.door import load_runtime
-        rt = load_runtime(cfg.policy['runtime'])
+        rt = _door_module(cfg, 'tag-printer register').RT
         if args.record:
             touches_q, saved = printer_pose.load_record(args.record)
             fit = printer_pose.locate(touches_q, printer_pose.touch_model(rt),
@@ -3178,8 +3202,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('-n', type=int, default=5, help='number of inferences')
     p.add_argument('--step', action='store_true',
                    help='take one observation each time Enter is pressed, until q then Enter (ignores -n). '
-                        'The door backend prints its estimates for each: the door angle, the handle, each '
-                        "camera's look, the F/T reading and the arm's clearance to the printer.")
+                        'What the backend put in chunk.info is printed for each (the door backend: the door '
+                        "angle, each camera's looks, its checks).")
     p = add('run', cmd_run, policy=True, dry=True, view=True)
     p.add_argument('--episodes', type=int, default=1)
     p.add_argument('--on-violation', choices=('stop', 'pause', 'ignore'), default='stop',

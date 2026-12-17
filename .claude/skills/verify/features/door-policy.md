@@ -1,23 +1,22 @@
 # Door policy
 
-The `door` backend runs the printer-door RL policy (RoboSimStudio `door_rl`): it reads joints,
-gripper, F/T peaks and where the cameras see the cyan handle, and outputs joint targets every
-0.1 s. It adds a clearance guard against the printer. It can be driven offline on a recorded
-episode (bring-up step 1, docs/door-policy.md) or in the live loop with the arm simulated.
+The printer-door RL policy is RoboSimStudio's `DoorBackend` (`door_rl/door_backend.py`), which
+`configs/policy/door_rl.yaml` loads by file path. It reads joints, gripper, F/T peaks and where the
+cameras see the cyan handle, and outputs joint targets every 0.1 s. It owns the detector, the door
+estimate, the finish rules and the printer-clearance guard. ur5-VLA runs it in the live loop and
+gives it the hardware layer. RoboSimStudio holds the offline replay tests (`door_rl/test_real_replay.py`,
+`test_offline_baseline.py`), so this skill does not.
 
 ## Sub-features
 
-- `door-offline` replays recorded episode 8 (2026-11-06) through the backend with the deploy
-  checkpoint, and saves every step.
-- `door-detect` finds the handle in the wrist and base cameras and casts it onto the door's circle;
-  the base camera is logged only.
 - `door-live-dry` runs a door episode in the live control loop with the arm, gripper and F/T sensor
   simulated and synthetic cameras.
+- `door-start-check` is the backend's printer-pose check: it holds the arm until it judges the shut handle, and ends the episode before any motion when it is off or unseen.
+- `door-shadow` runs the same episode with `--shadow`, which sends nothing to the arm.
 - `door-guard` stops the arm when it would come within `clearance_m` of the printer.
 
 ## How to get to it (user POV)
 
-- `.venv-lerobot/bin/python scripts/door_offline.py --ticks ... --frames wrist=... --frames base=... --checkpoint ... --out ...`
 - `ur5vla run -c configs/door.yaml -p configs/policy/door_rl.yaml --start printer_view [--shadow]`
   (on the cell; here, through `$E/door_dry.yaml` and `$E/door_rl_dry.yaml`)
 
@@ -25,60 +24,38 @@ episode (bring-up step 1, docs/door-policy.md) or in the live loop with the arm 
 
 Preconditions:
 
-- `$V doctor` is OK, including every `door have` line, and `E=$($V new door)` exists.
-- Set `RS=../robosimstudio-abhay`, `D=/data/ur5VLA-data/20261106-031031_demo/ep_008/cameras`, and
-  `CK=$(python3 -c "import yaml; print(yaml.safe_load(open('configs/policy/door_rl.yaml'))['checkpoint'])")`.
+- `$V doctor` is OK, including both `door have` lines, and `E=$($V new door)` exists.
+- Run from the checkout you are verifying with `PYTHONPATH=<repo>/src` set, because a worktree's
+  `.venv-lerobot` may be an editable install of another checkout.
 
-- **Offline replay.** Run
-  `$V exec $E --lerobot --label door_offline -- python scripts/door_offline.py --ticks $RS/examples/live/twins/printer_door/ref/ticks_ep008.npz --frames wrist=$D/wrist/rgb --frames base=$D/base/rgb --checkpoint $CK --out $E/door_offline.npz`.
-  It takes ~6 s. With update 15900 on 2026-12-10, the log read:
-  - `524 steps -> .../door_offline.npz`;
-  - `wrist: handle found in 69% of steps, accepted 19% (last at 27.4 s)`;
-  - `base: handle found in 100% of steps, accepted 99% ... [logged only]`;
-  - the shut door at about `-4 deg`;
-  - `contact wrench |F| median 1.34 N`.
-
-  A change to detection, the tool-weight model or the runtime moves these numbers: compare against
-  them and explain any difference.
 - **Live loop, dry.** Run
-  `$V ur5vla $E --lerobot -- run -c $E/door_dry.yaml -p $E/door_rl_dry.yaml --start printer_view -y --max-seconds 6`.
-  The log names the checkpoint and its update, `handle camera 'wrist' (on the arm)` and
-  `'base' (fixed; LOGGED ONLY ...)`. It moves to the calibration pose, then `printer_view`.
-  The journey passes when the episode ends on `timeout`. Read the end reason from the log line and
-  from `meta.json`.
+  `$V ur5vla $E --lerobot -- run -c $E/door_dry.yaml -p $E/door_rl_dry.yaml --start printer_view -y --max-seconds 20`.
+  The log names the backend's cameras (`handle camera 'wrist' (on the arm)`, `'base' (fixed; LOGGED ONLY ...)`),
+  then `PolicyInfo(backend='door', ... 'checkpoint_iter': 26400 ...)`. It moves to the calibration
+  pose, then `printer_view`. The synthetic cameras never show the handle, so the start check ends the
+  episode as `policy_done`, `handle_not_seen`, in about 1.6 s with 8 chunks. Read the end reason from
+  the `episode 0 ended:` line and from `meta.json` (`outcome.result.end_reason`, and `measured` in
+  `outcome.result.detail`). `ticks.npz` shows 0.0 deg of joint motion while servoing.
+- **Shadow.** The same with `--shadow`: the same end, 0.0 deg of motion, and no command sent.
 - **Clearance guard.** A `clearance` end reason names the point, the distance and the door band. It
-  needs a pose near the printer; the synthetic cameras never show the handle, so the door stays at
-  its start (shut).
+  needs a pose near the printer; the synthetic cameras never show the handle, so this dry run cannot
+  reach it. `tests/test_safety_plumbing.py::test_a_backends_guard_stops_the_episode` checks the loop's
+  half with a stand-in guard.
 
 ## Gotchas
 
-- **A `step` or `tcp_speed` stop in the first second means the chunk timing has regressed.** Until
-  2026-12-11 the door backend set each chunk's start (`ActionChunk.t_start`, then named `t_obs`) to the
-  observation's time. The chunk is merged
-  ~10-15 ms later, once the policy has run, and the merge drops that part of the step, so one tick
-  made it up at 1.6-4.5x the policy's speed. Every live dry episode stopped within 0.3 s, on `step`
-  (wrist 3 at 160-354 deg/s against 143) or `tcp_speed` (0.51-0.61 m/s against 0.5).
-  `crossfade_steps: 1` did not help.
-
-  `door.py` now stamps the chunk when inference finishes (`self.now()`), so each step starts when it
-  lands, as in training. `test_a_door_step_starts_when_its_chunk_lands_at_the_commanded_speed` guards
-  it. On 2026-12-11, 6 of 6 dry runs (3 x update 15900, 3 x update 21900) ran to the 8 s timeout:
-  - observations every 102-105 ms;
-  - peak per-tick speed 1.01-1.12x what each chunk asked;
-  - 15900, blind, peaked at 128 deg/s and 0.44 m/s, close to the limits; 21900 at 74 deg/s and 0.34 m/s.
-
-  A chunk whose observation came before a hold is refused (`refused: reset` in `chunks.jsonl`), and
+- A chunk whose observation came before a hold is refused (`refused: reset` in `chunks.jsonl`), and
   observations carry `held` until a chunk from after the hold is accepted. Before that rule, one inference slower than ~0.2 s let the stale
   chunk resume the arm and stopped it on `step` (272-425 deg/s). `test_a_chunk_from_before_a_hold_never_resumes_the_arm`
   in `tests/test_loop.py` guards it.
 
   Do not raise the limits, or edit the generated configs, to make the journey pass.
+- The start check ends the dry episode before the arm moves, so this journey cannot show chunk timing,
+  the clearance guard or the finish rules. A camera that sees the handle is needed for those.
 - Synthetic frames never contain the handle, so the live dry run cannot show detection or success.
-  Prove detection with the offline replay.
-- The door backend needs `.venv-lerobot` (CPU torch). In `.venv` it fails on import.
-- Synthetic cameras report no intrinsics: `door_rl_dry.yaml` adds the D415's and the OAK's. Without
-  them `connect` raises `camera 'wrist' reports no intrinsics`.
+  RoboSimStudio's replay tests prove detection.
+- The door backend needs `.venv-lerobot` (CPU torch). In `.venv` it fails at connect: `the door checkpoint is a torch file: run from a venv with torch`.
+- Synthetic cameras report no intrinsics: `door_dry.yaml` gives each camera `intrinsics:` (the D415's and the OAK's). Without
+  them `connect` raises `camera 'wrist': BackendContext.intrinsics has none for it`.
 - `door.yaml`'s real cameras cannot be overridden in one file (the merge keeps their device keys);
   that is why `door_nocams.yaml` removes them first.
-- The offline replay applies no actions (the arm follows the recording), so inputs 18-20, 30 and
-  32-38 drift from a closed-loop run by design.

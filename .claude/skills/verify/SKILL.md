@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Prove a change to ur5-VLA (the `ur5vla` CLI that runs policies on a UR5 arm) works by driving the real CLI in dry run -- simulated arm, gripper and F/T sensor, synthetic cameras, no network -- and the offline door-policy replay. Use after changing the control loop, safety layer, policy backends (door, replay), recording, or `to-lerobot` conversion, before saying it works. Never moves or connects to the real arm.
+description: Prove a change to ur5-VLA (the `ur5vla` CLI that runs policies on a UR5 arm) works by driving the real CLI in dry run -- simulated arm, gripper and F/T sensor, synthetic cameras, no network -- and the door policy (RoboSimStudio's backend) in the live loop. Use after changing the control loop, safety layer, policy backends (replay, or how the door backend is loaded), recording, or `to-lerobot` conversion, before saying it works. Never moves or connects to the real arm.
 ---
 
 # Verify ur5-VLA
@@ -29,7 +29,7 @@ It checks:
 - `unshare -rn` works and its namespace has no route;
 - both venvs start (`.venv`, `.venv-lerobot`);
 - `configs/dry_run.yaml` is still a pure dry run;
-- the door journeys' inputs exist outside the repo.
+- the door backend file and checkpoint, which live in RoboSimStudio, exist.
 
 It ends `OK: worth driving` or `NOT OK`. Run it first, and again whenever anything looks off.
 
@@ -48,12 +48,12 @@ E=$($V new <short-name>)        # e.g. E=$($V new door-step)
 It creates `runs/verify/<stamp>-<name>/` (git-ignored), holding:
 - `dry.yaml`: `configs/dry_run.yaml`, recording into `$E`;
 - `door_nocams.yaml` + `door_dry.yaml`: `configs/door.yaml` with its real cameras swapped for
-  synthetic ones, dry run on, recording into `$E`;
-- `door_rl_dry.yaml`: `configs/policy/door_rl.yaml` plus camera intrinsics (synthetic cameras report
+  synthetic ones, dry run on, recording into `$E`. The synthetic cameras in `door_dry.yaml` carry each real camera's `calibration:` and `intrinsics:` (synthetic cameras report
   none);
+- `door_rl_dry.yaml`: a copy of `configs/policy/door_rl.yaml` (its `backend:` is RoboSimStudio's `door_backend.py`);
 - `git_head.txt`, `git_status.txt`: the build under test.
 
-The configs are generated from the live files each time, so they track edits to `door.yaml` and
+The configs are generated from the live files each time, so they track edits to `door.yaml`, except the cameras' `calibration:` and `intrinsics:`, which `ur5v new` sets, and
 `door_rl.yaml`. Ready means `$V new` printed the path.
 
 ## Drive
@@ -74,7 +74,7 @@ $V exec   $E [--lerobot] [--timeout S] [--label L] -- <command...>   # scripts, 
 Concrete recipes are in [features/](features/README.md); start with its README.
 
 Complementary, not a substitute: `$V exec $E --label pytest -- python -m pytest -q` (unit tests;
-`--lerobot` adds the door tests' torch paths).
+`--lerobot` adds the torch paths. Set `PYTHONPATH=<repo>/src` when the venv's editable install points at another checkout).
 
 ## Evidence
 

@@ -9,7 +9,7 @@ from ur5vla import config as config_mod
 from ur5vla.config import ConfigError, SafetyConfig
 from ur5vla.control.chunks import ChunkBuffer
 from ur5vla.control.safety import SafetyLayer, describe
-from ur5vla.policy import BACKENDS
+from ur5vla.policy import BACKENDS, backend_class
 from ur5vla.policy.base import ActionMapping
 from ur5vla.robot.kinematics import fk, tool_point
 from ur5vla.types import ActionChunk, Observation, RobotState
@@ -256,8 +256,13 @@ def test_mapping_absolute_delta_and_gripper_range():
 @pytest.mark.parametrize('policy', sorted((CONFIGS / 'policy').glob('*.yaml')), ids=lambda p: p.stem)
 def test_shipped_configs_parse(policy):
     cfg = config_mod.load(CONFIGS / 'cell.yaml', policy)
-    # Against the registry, not a hand-written list, so adding a backend does not break this.
-    assert cfg.policy['backend'] in BACKENDS
+    backend = cfg.policy['backend']
+    # Against the registry, not a hand-written list, so adding a backend does not break this. A
+    # backend file from another checkout (door_rl.yaml's) must load, where that checkout exists.
+    if backend not in BACKENDS:
+        if not Path(backend.rsplit(':', 1)[0]).is_file():
+            pytest.skip(f'{backend}: not on this machine')
+        backend_class(backend)
     assert cfg.robot.ip == '192.168.10.125'
     assert config_mod.load(CONFIGS / 'dry_run.yaml', policy).robot.dry_run
 

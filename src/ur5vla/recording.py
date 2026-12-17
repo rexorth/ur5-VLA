@@ -59,7 +59,7 @@ TICK_FIELDS = ('t', 'q', 'qd', 'tcp_pose', 'wrench', 'gripper', 'q_cmd', 'g_cmd'
 def _jsonable(x: Any) -> Any:
     if isinstance(x, np.ndarray):
         return x.tolist()
-    if isinstance(x, (np.floating, np.integer)):
+    if isinstance(x, (np.floating, np.integer, np.bool_)):
         return x.item()
     if isinstance(x, dict):
         return {str(k): _jsonable(v) for k, v in x.items()}
@@ -198,14 +198,15 @@ class EpisodeRecorder:
     # ---- internals ----
 
     def _write_line(self, f, record: dict[str, Any]) -> None:
-        line = json.dumps(_jsonable(record))
+        # A value JSON cannot encode (a Path, a set) is written as str() instead of raising.
+        line = json.dumps(_jsonable(record), default=str)
         with self._file_lock:
             if f is not None and not f.closed:
                 f.write(line + '\n')
                 f.flush()
 
     def _write_meta(self) -> None:
-        (self.dir / META).write_text(json.dumps(_jsonable(self._meta), indent=2))
+        (self.dir / META).write_text(json.dumps(_jsonable(self._meta), indent=2, default=str))
 
     def _poll_frames(self) -> None:
         last_seq: dict[str, int | None] = {name: None for name in self.cameras}

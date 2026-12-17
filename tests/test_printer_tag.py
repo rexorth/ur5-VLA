@@ -25,6 +25,8 @@ from ur5vla.robot import ik
 from ur5vla.robot.kinematics import fk
 from ur5vla.types import CameraIntrinsics, Frame, RobotState
 
+from rss_door import SPEC, needs_door, runtime
+
 pytest.importorskip('cv2', reason='perception needs OpenCV (the `cameras` extra)')
 
 TCP = np.array([0.0, 0.0, 0.2147])
@@ -215,19 +217,14 @@ def test_rendered_images_go_through_the_real_detector_to_the_printer_pose():
 # ---- the command, end to end: a stub arm and a stub wrist camera that renders the tag ----
 
 CLI_CONFIG = Path(__file__).resolve().parents[1] / 'configs' / 'door.yaml'
-CLI_POLICY = Path(__file__).resolve().parents[1] / 'configs' / 'policy' / 'door_rl.yaml'
-RUNTIME = Path('/home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/door_policy_runtime.py')
-needs_runtime = pytest.mark.skipif(not RUNTIME.is_file(), reason='the RoboSimStudio door_rl runtime is not here')
+# The geometry these tests build (the tag's place, its views) fits this printer pose, so they use
+# it, not whatever configs/policy/door_rl.yaml was last measured at.
+CLI_PRINTER = (0.9273, -0.1937, 178.26)
 CLI_INTR = CameraIntrinsics(fx=600.0, fy=600.0, cx=320.0, cy=240.0, width=640, height=480)
 CLI_TAG_M = 0.08
 CLI_Q = np.deg2rad([-19.49, -42.49, -91.12, -72.28, 93.36, -3.33])     # printer_view
 # the wrist camera: 6 cm off the flange, looking along the tool
 CLI_HANDEYE = HandEye(transform(np.eye(3), [0.0, 0.06, 0.03]), 'wrist')
-
-
-def _policy_printer():
-    p = yaml.safe_load(CLI_POLICY.read_text())['printer']
-    return p['x'], p['y'], p['yaw_deg']
 
 
 class TagWorld:
@@ -282,6 +279,8 @@ class StillArm:
 
 def run_tag_printer(monkeypatch, tmp_path, world, argv):
     handeye_file = CLI_HANDEYE.save(tmp_path / 'wrist_handeye.yaml')
+    policy = tmp_path / 'policy.yaml'
+    policy.write_text(f'backend: {SPEC}\nprinter: {{x: {CLI_PRINTER[0]}, y: {CLI_PRINTER[1]}, yaw_deg: {CLI_PRINTER[2]}}}\n')
     real_load = cli._load
 
     def load(args):
@@ -293,7 +292,7 @@ def run_tag_printer(monkeypatch, tmp_path, world, argv):
     monkeypatch.setattr(cli, '_start_cameras', lambda cfg, names, **kw: {'wrist': WristCamera(world)})
     monkeypatch.setattr(cli, '_stop_cameras', lambda cams: None)
     monkeypatch.setattr(cli, 'make_arm', lambda cfg: StillArm())
-    args = cli.build_parser().parse_args(['tag-printer', *argv, '-c', str(CLI_CONFIG), '-p', str(CLI_POLICY),
+    args = cli.build_parser().parse_args(['tag-printer', *argv, '-c', str(CLI_CONFIG), '-p', str(policy),
                                           '--handeye', str(handeye_file), '--frames', '3'])
     return args.fn(args)
 
@@ -305,11 +304,10 @@ def _printer_line(out):
     return p['x'], p['y'], p['yaw_deg']
 
 
-@needs_runtime
+@needs_door
 def test_the_command_registers_then_finds_a_moved_printer(monkeypatch, tmp_path, capsys):
-    from ur5vla.policy.door import load_runtime
-    x, y, yaw = _policy_printer()
-    z = float(load_runtime(str(RUNTIME)).NOMINAL_ORIGIN[2])
+    x, y, yaw = CLI_PRINTER
+    z = float(runtime().NOMINAL_ORIGIN[2])
     world = TagWorld(printer_tag.pose_matrix(x, y, z, math.radians(yaw)))
     assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0, \
         capsys.readouterr()
@@ -332,13 +330,12 @@ def test_the_command_registers_then_finds_a_moved_printer(monkeypatch, tmp_path,
 SWEEP = [(0, 0, 1.5), (0, 0, -1.5), (20, 0, 0), (0, -20, 0), (-15, 10, -1.5), (30, -20, 3), (-25, 30, -4)]
 
 
-@needs_runtime
+@needs_door
 def test_the_command_finds_the_printer_after_each_of_several_moves(monkeypatch, tmp_path, capsys):
     """One 80 mm tag, square on, 0.45 m from the camera, ~0.5 m from the printer origin: the case where
     the tag's own rotation is poorly seen and the lever to the printer origin multiplies it."""
-    from ur5vla.policy.door import load_runtime
-    x, y, yaw = _policy_printer()
-    z = float(load_runtime(str(RUNTIME)).NOMINAL_ORIGIN[2])
+    x, y, yaw = CLI_PRINTER
+    z = float(runtime().NOMINAL_ORIGIN[2])
     world = TagWorld(printer_tag.pose_matrix(x, y, z, math.radians(yaw)))
     assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0
     capsys.readouterr()
@@ -358,11 +355,10 @@ def test_the_command_finds_the_printer_after_each_of_several_moves(monkeypatch, 
     assert not any('<--' in f or 'exit' in f for f in found), '\n'.join(found)
 
 
-@needs_runtime
+@needs_door
 def test_the_command_says_what_one_square_on_view_cannot_show(monkeypatch, tmp_path, capsys):
-    from ur5vla.policy.door import load_runtime
-    x, y, yaw = _policy_printer()
-    world = TagWorld(printer_tag.pose_matrix(x, y, float(load_runtime(str(RUNTIME)).NOMINAL_ORIGIN[2]),
+    x, y, yaw = CLI_PRINTER
+    world = TagWorld(printer_tag.pose_matrix(x, y, float(runtime().NOMINAL_ORIGIN[2]),
                                              math.radians(yaw)))
     assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0
     assert 'WARNING: tag 0 was seen from one view, nearly square on' in capsys.readouterr().err
@@ -426,7 +422,7 @@ def test_the_command_says_so_when_no_tag_is_seen(monkeypatch, tmp_path, capsys):
     assert 'no tag seen' in capsys.readouterr().err
 
 
-@needs_runtime
+@needs_door
 def test_register_refuses_to_guess_the_tag_size(monkeypatch, tmp_path):
     world = TagWorld(printer_tag.pose_matrix(0.9, -0.2, 0.0, math.pi))
     with pytest.raises(SystemExit, match='--tag-size'):

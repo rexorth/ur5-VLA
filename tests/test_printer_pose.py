@@ -6,24 +6,23 @@ import pytest
 
 from ur5vla import cli, printer_pose
 from ur5vla import config as config_mod
-from ur5vla.policy.door import load_runtime
 from ur5vla.robot import SimArm
 from ur5vla.robot.ik import solve
 
-RUNTIME = Path('/home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/door_policy_runtime.py')
-needs_runtime = pytest.mark.skipif(not RUNTIME.is_file(), reason='the RoboSimStudio door_rl runtime is not here')
-pytestmark = needs_runtime
+from rss_door import SPEC, needs_door, runtime
+
+pytestmark = needs_door
 
 POSE = (0.9435, -0.2238, math.radians(173.0))
 SEED = np.deg2rad([-19.49, -42.49, -91.12, -72.28, 93.36, -3.33])
 ORDER = ['door_top_hinge', 'door_top_handle', 'door_bottom_handle', 'door_bottom_hinge',
          'handle_front', 'handle_top']
-POLICY = f'backend: door\nruntime: {RUNTIME}\nprinter: {{x: 0.9179, y: -0.1958, yaw_deg: 171.43}}\n'
+POLICY = f'backend: {SPEC}\nprinter: {{x: 0.9179, y: -0.1958, yaw_deg: 171.43}}\n'
 
 
 @pytest.fixture(scope='module')
 def rt():
-    return load_runtime(RUNTIME)
+    return runtime()
 
 
 @pytest.fixture(scope='module')

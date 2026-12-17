@@ -265,7 +265,10 @@ class ControlLoop:
             self._end_reason, self._end_detail = reason, detail or {}
         log.info('episode end: %s %s', reason, detail or '')
         if self._recorder is not None:
-            self._recorder.log_event('end', reason=reason, **(detail or {}))
+            try:        # the end must take effect, and its caller may be a stop in progress
+                self._recorder.log_event('end', reason=reason, **(detail or {}))
+            except Exception:
+                log.exception('could not log the episode end')
         self._done.set()
 
     # ---- execution thread ----
@@ -548,7 +551,8 @@ class ControlLoop:
                 chunk = self._call_backend(obs)
             except PolicyDone as exc:
                 if running.is_set():
-                    self._end('policy_done', {'detail': str(exc)})
+                    self._end('policy_done', {'detail': str(exc),
+                                              **({'measured': exc.detail} if exc.detail else {})})
                 return
             except Exception as exc:
                 if not running.is_set():

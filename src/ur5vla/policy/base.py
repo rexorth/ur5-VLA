@@ -9,17 +9,25 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ..types import ActionChunk, Observation, PolicyInfo
+from ..types import ActionChunk, CameraIntrinsics, CameraPose, Observation, PolicyInfo
+
+if TYPE_CHECKING:
+    from ..config import RunConfig
 
 ACTION_MODES = ('absolute', 'delta')
 
 
 class PolicyDone(Exception):
-    """Raised by infer() when a backend has nothing more to give (e.g. replay ran out)."""
+    """Raised by infer() when a backend has nothing more to give (e.g. replay ran out). The message is
+    the reason; `detail` is what the backend measured, saved with the episode's end as `measured`."""
+
+    def __init__(self, reason: str = '', detail: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.detail = detail or {}
 
 
 class PolicyBackend(ABC):
@@ -65,9 +73,20 @@ class PolicyBackend(ABC):
 
 @dataclass
 class BackendContext:
-    """Handed to PolicyBackend.attach(): the run's config and what its cameras report."""
-    cfg: Any                                # config.RunConfig
-    intrinsics: dict[str, Any] = field(default_factory=dict)   # camera name -> CameraIntrinsics | None
+    """Handed to PolicyBackend.attach(): what the run knows and an Observation does not carry.
+
+    A backend from outside this package reads these fields and its own policy-file section, never
+    `cfg`. All three F/T fields are None when `ft_sensor.type` is `none`; with a sensor, `ft_tare_q`
+    is None until `ft_sensor.tare_q_deg` is set, and `tool_mass_kg` is None when it is set to null.
+    """
+    cfg: RunConfig
+    intrinsics: dict[str, CameraIntrinsics | None] = field(default_factory=dict)
+    # Camera name -> pose (cameras.<name>.calibration); a camera without one is absent.
+    camera_poses: dict[str, CameraPose] = field(default_factory=dict)
+    ft_tare_q: np.ndarray | None = None     # (6,) rad: the arm's pose when the F/T sensor was zeroed
+    tool_mass_kg: float | None = None       # kg: the tool past the F/T sensor
+    # (3,) m: the tool's centre of mass from the F/T sensor's torque origin, in the flange's axes
+    tool_com_m: np.ndarray | None = None
 
 
 @dataclass
