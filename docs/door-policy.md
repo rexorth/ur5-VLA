@@ -17,6 +17,7 @@ from step 3 on.
 |---|---|
 | `configs/door.yaml` | The cell for this task (a master of its own): the joint limits, the TCP speed, gripper force 0.1, the tool-weight model and the cameras' calibration files |
 | `configs/policy/door_rl.yaml` | The policy: runtime path, checkpoint, printer pose, the cameras' handle detectors, gripper calibration, guard, success, door-angle age, time scale |
+| `configs/policy/door_26400.yaml` | Checkpoint 26400, which opens the door, lets go and backs off, run through RoboSimStudio's own `DoorBackend` class (`backend:` a file path). That class owns the detector, the door estimate, the finish rules and the clearance guard, and parses every key but `backend`, `compliance` and `control`: see section 13 of `door_rl/DEPLOY.md`. It starts each episode with a printer-pose check, and ends as `printer_pose_off` or `handle_not_seen` before any motion if that check fails. This page's steps and the `door` backend's rules describe `door_rl.yaml` |
 | `configs/calibration/base_overlay_estimate.yaml` | The base OAK's pose in the robot base frame, read off the sim overlay by eye: an ESTIMATE, so that camera is logged only |
 | `src/ur5vla/policy/door.py` | The `door` backend |
 | `scripts/door_offline.py` | Bring-up step 1: a recorded episode through the backend, offline |
