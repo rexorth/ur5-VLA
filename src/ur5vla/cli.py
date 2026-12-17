@@ -1026,7 +1026,7 @@ def _quit_typed() -> bool:
 
 def _info_lines(info: dict) -> list[str]:
     """What a backend put in chunk.info, one `key: value` line each. Arrays of more than 8 numbers
-    (the policy's inputs and actions) are summarised by their shape."""
+    (the door policy's 69 inputs) are summarised by their shape."""
     def show(v):
         if isinstance(v, np.ndarray):
             return f'array {v.shape}' if v.size > 8 else show(v.tolist())
@@ -2158,10 +2158,13 @@ keys: [Enter] capture a view  [u] undo  [d] done  [q] quit without saving"""
 
 def _door_module_or_none(cfg: config_mod.RunConfig):
     """The module the policy file's `backend:` loads, when it has the door backend's `RT`, else None."""
-    try:
-        module = sys.modules[backend_class((cfg.policy or {}).get('backend', '')).__module__]
-    except ValueError:
+    name = (cfg.policy or {}).get('backend')
+    if not name:
         return None
+    try:
+        module = sys.modules[backend_class(name).__module__]
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     return module if hasattr(module, 'RT') else None
 
 
@@ -2260,8 +2263,7 @@ def cmd_calibrate_basecam(args) -> int:
     print(f'\nto use it, in the run config under cameras.{camera}:\n'
           f'    calibration: {path}\n'
           f'and in the policy file under cameras.{camera}:\n'
-          f'    fuse: true\n    detector: {{max_off_circle_m: 0.02}}   '
-          f'# keep the other detector keys; this tightens 0.20')
+          f'    fuse: true')
     return 0
 
 

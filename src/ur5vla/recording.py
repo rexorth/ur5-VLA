@@ -59,7 +59,7 @@ TICK_FIELDS = ('t', 'q', 'qd', 'tcp_pose', 'wrench', 'gripper', 'q_cmd', 'g_cmd'
 def _jsonable(x: Any) -> Any:
     if isinstance(x, np.ndarray):
         return x.tolist()
-    if isinstance(x, (np.floating, np.integer)):
+    if isinstance(x, (np.floating, np.integer, np.bool_)):
         return x.item()
     if isinstance(x, dict):
         return {str(k): _jsonable(v) for k, v in x.items()}
@@ -198,7 +198,7 @@ class EpisodeRecorder:
     # ---- internals ----
 
     def _write_line(self, f, record: dict[str, Any]) -> None:
-        line = json.dumps(_jsonable(record), default=str)   # a backend's odd value: text, not a lost line
+        line = json.dumps(_jsonable(record), default=str)   # a value JSON cannot encode (a Path, a set) is written as str() instead of raising
         with self._file_lock:
             if f is not None and not f.closed:
                 f.write(line + '\n')

@@ -15,10 +15,10 @@
 backend: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/door_backend.py:DoorBackend
 checkpoint: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/runs/ppo_door_v9_ring/candidate_26400.pt
 
-# Measured by touch (ur5vla locate-printer), 2026-12-16 19:11. Measure it again whenever the printer
+# Measured by touch (ur5vla locate-printer), 2026-12-16 20:12. Measure it again whenever the printer
 # may have moved: the start check ends the episode before any motion when the shut handle is not
 # where this pose puts it.
-printer: {x: 0.8975, y: -0.1341, yaw_deg: 179.09}
+printer: {x: 0.8996, y: -0.1380, yaw_deg: 179.81}
 
 # Camera calibration and intrinsics are the run config's (configs/door.yaml, cameras.<name>).
 cameras:
@@ -32,10 +32,10 @@ gripper_shut_reading: 0.906
 clearance_m: 0.02
 horizon: 4
 torch_threads: 1
-time_scale: 2                 # half speed, as in the 2026-12-11 runs: each 0.1 s policy step takes 0.2 s
+time_scale: 2                 # half speed: each 0.1 s policy step takes 0.2 s
 
 compliance: false
 control:
-  refill_fraction: 0.5        # with horizon 4 at 0.1 s: the next step is asked for 0.1 s after the last
+  refill_fraction: 0.5        # asks again one step after the last
   crossfade_steps: 0          # each chunk starts at the previous target, so no blend is needed
   max_episode_s: 112          # the policy's 55 s at half speed (110 s), plus up to 1.5 s of start check

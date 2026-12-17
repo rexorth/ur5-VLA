@@ -554,7 +554,7 @@ def parse(raw: dict[str, Any], source: str | None = None) -> RunConfig:
     policy = raw.get('policy') or {}
     if policy and 'backend' not in policy:
         raise ConfigError('policy.backend is required (openpi | lerobot | replay | scripted, '
-                          'or package.module:Class)')
+                          'package.module:Class, or /absolute/path/file.py:Class)')
     safety = from_dict(SafetyConfig, raw.get('safety'), 'safety')
     ft_sensor = from_dict(FTSensorConfig, raw.get('ft_sensor'), 'ft_sensor')
     if safety.contact_limit_n is not None or safety.contact_limit_nm is not None:

@@ -227,10 +227,6 @@ CLI_Q = np.deg2rad([-19.49, -42.49, -91.12, -72.28, 93.36, -3.33])     # printer
 CLI_HANDEYE = HandEye(transform(np.eye(3), [0.0, 0.06, 0.03]), 'wrist')
 
 
-def _policy_printer():
-    return CLI_PRINTER
-
-
 class TagWorld:
     """Where the printer is; the tag rides on it. The tag sits 0.45 m in front of the wrist camera at
     printer_view, facing it, wherever the printer is at registration."""
@@ -310,7 +306,7 @@ def _printer_line(out):
 
 @needs_door
 def test_the_command_registers_then_finds_a_moved_printer(monkeypatch, tmp_path, capsys):
-    x, y, yaw = _policy_printer()
+    x, y, yaw = CLI_PRINTER
     z = float(runtime().NOMINAL_ORIGIN[2])
     world = TagWorld(printer_tag.pose_matrix(x, y, z, math.radians(yaw)))
     assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0, \
@@ -338,7 +334,7 @@ SWEEP = [(0, 0, 1.5), (0, 0, -1.5), (20, 0, 0), (0, -20, 0), (-15, 10, -1.5), (3
 def test_the_command_finds_the_printer_after_each_of_several_moves(monkeypatch, tmp_path, capsys):
     """One 80 mm tag, square on, 0.45 m from the camera, ~0.5 m from the printer origin: the case where
     the tag's own rotation is poorly seen and the lever to the printer origin multiplies it."""
-    x, y, yaw = _policy_printer()
+    x, y, yaw = CLI_PRINTER
     z = float(runtime().NOMINAL_ORIGIN[2])
     world = TagWorld(printer_tag.pose_matrix(x, y, z, math.radians(yaw)))
     assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0
@@ -361,7 +357,7 @@ def test_the_command_finds_the_printer_after_each_of_several_moves(monkeypatch, 
 
 @needs_door
 def test_the_command_says_what_one_square_on_view_cannot_show(monkeypatch, tmp_path, capsys):
-    x, y, yaw = _policy_printer()
+    x, y, yaw = CLI_PRINTER
     world = TagWorld(printer_tag.pose_matrix(x, y, float(runtime().NOMINAL_ORIGIN[2]),
                                              math.radians(yaw)))
     assert run_tag_printer(monkeypatch, tmp_path, world, ['register', '--tag-size', str(CLI_TAG_M)]) == 0

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ..types import ActionChunk, CameraPose, Observation, PolicyInfo
+from ..types import ActionChunk, CameraIntrinsics, CameraPose, Observation, PolicyInfo
 
 if TYPE_CHECKING:
     from ..config import RunConfig
@@ -80,8 +80,8 @@ class BackendContext:
     is None until `ft_sensor.tare_q_deg` is set, and `tool_mass_kg` is None when it is set to null.
     """
     cfg: RunConfig
-    intrinsics: dict[str, Any] = field(default_factory=dict)   # camera name -> CameraIntrinsics | None
-    # Camera name -> calibrated pose (cameras.<name>.calibration); a camera without one is absent.
+    intrinsics: dict[str, CameraIntrinsics | None] = field(default_factory=dict)
+    # Camera name -> pose (cameras.<name>.calibration); a camera without one is absent.
     camera_poses: dict[str, CameraPose] = field(default_factory=dict)
     ft_tare_q: np.ndarray | None = None     # (6,) rad: the arm's pose when the F/T sensor was zeroed
     tool_mass_kg: float | None = None       # kg: the tool past the F/T sensor

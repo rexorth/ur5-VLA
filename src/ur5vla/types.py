@@ -72,14 +72,14 @@ class CameraIntrinsics:
 
 @dataclass(frozen=True, eq=False)
 class CameraPose:
-    """A camera's calibrated pose: exactly one of `T_flange_cam` (a camera on the arm) or
+    """A camera's pose: exactly one of `T_flange_cam` (a camera on the arm) or
     `T_base_cam` (a camera fixed in the cell).
 
     Both are 4x4 and give the camera frame, in OpenCV optical axes (x right, y down, z forward).
     The flange frame is UR tool0, with no TCP offset.
     """
-    T_flange_cam: np.ndarray | None = None  # camera in the flange frame
-    T_base_cam: np.ndarray | None = None    # camera in the robot base frame
+    T_flange_cam: np.ndarray | None = None
+    T_base_cam: np.ndarray | None = None
     calibrated: bool = True                 # False: an estimate, not a calibration
     source: str = ''                        # the calibration file's path, for logs
 

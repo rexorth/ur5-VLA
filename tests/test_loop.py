@@ -719,10 +719,11 @@ def test_a_stop_saves_what_the_backend_measured(tmp_path):
 def test_the_recorder_writes_a_value_json_cannot_as_text(tmp_path):
     rec = EpisodeRecorder(tmp_path / 'ep', {}, config_mod.parse({'robot': {'dry_run': True}}).logging)
     rec.start({'calibration': Path('/cal/wrist.yaml')})
-    rec.log_event('note', cameras={'wrist'})
+    rec.log_event('note', cameras={'wrist'}, seen=np.bool_(False))
     rec.finish({'result': 'ok'})
     assert json.loads((rec.dir / META).read_text())['calibration'] == '/cal/wrist.yaml'
     assert [e['cameras'] for e in read_jsonl(rec.dir / EVENTS) if e['kind'] == 'note'] == ["{'wrist'}"]
+    assert [e['seen'] for e in read_jsonl(rec.dir / EVENTS) if e['kind'] == 'note'] == [False]
 
 
 def test_an_end_the_log_cannot_write_still_ends_the_episode(tmp_path, monkeypatch):

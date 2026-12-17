@@ -9,6 +9,7 @@ for this form).
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import importlib.util
 import sys
@@ -27,7 +28,7 @@ BACKENDS: dict[str, str] = {
 
 
 def _load_file_module(path: Path):
-    name = '_ur5vla_backend_' + ''.join(c if c.isalnum() else '_' for c in str(path))
+    name = f'_ur5vla_backend_{path.stem}_{hashlib.sha1(str(path).encode()).hexdigest()[:10]}'
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, path)

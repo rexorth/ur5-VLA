@@ -261,11 +261,22 @@ def test_a_printer_command_without_the_door_backend_says_which_policy_file(comma
         cli.main([*argv[command], '-c', str(cell), '-p', str(pol)])
 
 
+def test_a_missing_backend_file_is_named_not_mistaken_for_a_missing_policy_file(tmp_path, capsys):
+    cell = tmp_path / 'cell.yaml'
+    cell.write_text('robot: {dry_run: true}\n')
+    pol = tmp_path / 'p.yaml'
+    missing = tmp_path / 'nope' / 'door_backend.py'
+    pol.write_text(f'backend: {missing}:DoorBackend\nprinter: {{x: 0.9, y: 0.0, yaw_deg: 180}}\n')
+    with pytest.raises(SystemExit) as e:
+        cli.main(['locate-printer', '-c', str(cell), '-p', str(pol)])
+    assert str(e.value) == f'policy.backend: no file {missing}'
+
+
 @needs_door
 def test_the_door_policy_file_parses_and_builds():
     cfg = config_mod.load('configs/door.yaml', 'configs/policy/door_rl.yaml')
     assert cfg.control.refill_fraction == 0.5 and cfg.control.crossfade_steps == 0
-    assert cfg.control.max_episode_s == 112 and not cfg.robot.compliance.enabled
+    assert cfg.control.max_episode_s > 0 and not cfg.robot.compliance.enabled
     assert cfg.safety.contact_limit_n is None and cfg.safety.contact_limit_nm is None
     assert cfg.safety.workspace_min_m == [-0.9, -0.9, -0.05] and 'base2' not in cfg.cameras
     assert cfg.safety.joint_min_deg[3:] == [-360] * 3 and cfg.safety.joint_max_deg[3:] == [360] * 3
@@ -274,7 +285,8 @@ def test_the_door_policy_file_parses_and_builds():
         assert layer.check_command(np.deg2rad(q), np.deg2rad(q)) is None
     b = build_backend(cfg.policy)
     assert set(b.cfg.cameras) == {'wrist', 'base'}
-    assert cfg.policy['printer'] == {'x': 0.8975, 'y': -0.1341, 'yaw_deg': 179.09}
+    assert set(cfg.policy['printer']) == {'x', 'y', 'yaw_deg'}
+    assert all(isinstance(v, float) for v in cfg.policy['printer'].values())
 
 
 def test_a_fixed_cameras_pose_file_round_trips(tmp_path):

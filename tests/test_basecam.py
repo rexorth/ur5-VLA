@@ -164,7 +164,7 @@ class TestShutHandleCheck:
                                   INTR.matrix, INTR.dist)
         u, v = uv.reshape(2)
         img = np.zeros((480, 640, 3), np.uint8)
-        img[int(v) - 4:int(v) + 4, int(u) - 4:int(u) + 4] = (20, 160, 204)     # the handle's cyan: hue 198
+        img[int(v) - 4:int(v) + 4, int(u) - 4:int(u) + 4] = (20, 160, 204)     # the handle's cyan: hue 194
         return img
 
     def _check(self, rgb, T):
@@ -315,7 +315,7 @@ class TestTheCommand:
         assert fc.calibrated and fc.camera == 'base' and fc.residuals.n == 12
         mm, deg = pose_error(fc.T_base_cam, T_BC)
         assert mm < 10 and deg < 0.5, (mm, deg)
-        assert 'fuse: true' in out and 'max_off_circle_m: 0.02' in out
+        assert 'fuse: true' in out and 'max_off_circle_m' not in out
         (record,) = (tmp_path / 'runs' / 'basecam').glob('*.json')
         assert len(json.loads(record.read_text())['captures']) == 12
 
