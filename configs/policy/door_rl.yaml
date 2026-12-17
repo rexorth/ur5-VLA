@@ -10,7 +10,8 @@
 # finish rules (released / release_late / timeout, and printer_pose_off / handle_not_seen before any
 # motion) and the printer-clearance guard. It parses every key here except backend, compliance and
 # control, and raises on any other key: see section 13 of DEPLOY.md in its folder for every key, its
-# default and its source. Tested with that folder at robosimstudio-abhay commit 7583d69.
+# default and its source. Each episode's meta.json records the checkpoint's and the runtime's sha256
+# (policy_info.metadata).
 backend: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/door_backend.py:DoorBackend
 checkpoint: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/runs/ppo_door_v9_ring/candidate_26400.pt
 

@@ -175,7 +175,7 @@ sections 8, 9 and 15):
 | `force` / `torque` | ur5-VLA's: the raw reading's norm, tool weight included: 100 N / 5 N m (`safety.ft_limit_n`, `ft_limit_nm`). `configs/door.yaml` sets no `contact_limit_n/_nm` |
 | `clearance` | The backend's guard, which ur5-VLA's safety layer runs on the measured joints and every target, every tick. The flange, D415, wrist, mid-forearm or elbow within `clearance_m` (2 cm) of the printer's case, AMS or door glass. The door may be anywhere within `guard_rate_deg_s` (50 deg/s) x the time since it was last seen of that angle, from 0 to 120 deg; the check takes the worst of that band |
 | `printer_pose_off`, `handle_not_seen` | The start check, before any motion: the shut handle is more than 25 mm from where `printer:` puts it, or no camera saw it within 1.5 s |
-| `released` | The door is confirmed at 90 deg or more, the gripper is open and the fingertip is 10 cm out past the door. The expected end |
+| `released` | Once the confirmed door angle has reached 90 deg: the gripper is open, the door is at 85 deg or more and the fingertip is 10 cm out past the door's outermost point. The expected end |
 | `release_late` | 3 s after the door first reached 90 deg, if `released` never fired (the backstop) |
 | `timeout` | 55 s of policy time (`timeout_s`), counted from the first policy step |
 

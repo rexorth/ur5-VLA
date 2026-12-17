@@ -5,11 +5,12 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ur5vla.policy import backend_class
 
-FILE = Path('/home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl/door_backend.py')
-SPEC = f'{FILE}:DoorBackend'
+SPEC = yaml.safe_load((Path(__file__).resolve().parents[1] / 'configs/policy/door_rl.yaml').read_text())['backend']
+FILE = Path(SPEC.rsplit(':', 1)[0])
 needs_door = pytest.mark.skipif(not FILE.is_file(), reason='the RoboSimStudio door_rl folder is not here')
 
 
