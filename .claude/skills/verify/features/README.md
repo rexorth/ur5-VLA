@@ -37,8 +37,8 @@ Each feature file has an H1 title and one paragraph, then exactly four H2 sectio
 
 - [Policy run](./policy-run.md) covers a policy episode end to end: the start, the control loop,
   the safety stops, `--shadow`, and the recording.
-- [Door policy](./door-policy.md) covers the printer-door RL backend offline (a recorded episode)
-  and in the live loop dry.
+- [Door policy](./door-policy.md) covers RoboSimStudio's printer-door backend in the live loop, dry and
+  `--shadow`.
 - [Policy check](./policy-check.md) covers querying a policy without motion.
 - [Arm, gripper and I/O](./arm-devices.md) covers `state`, `gripper` and `io` on the simulated
   arm.

@@ -353,3 +353,19 @@ class TestTheCommand:
 
 def basecam_path():
     return cli.BASECAM_PATH
+
+
+@needs_door
+def test_the_handle_check_reads_its_printer_and_detector_from_the_door_policy_file(capsys):
+    from types import SimpleNamespace
+
+    from ur5vla import config as config_mod
+    cfg = config_mod.load('configs/door.yaml', 'configs/policy/door_rl.yaml')
+    cfg.cameras['base'].pop('calibration', None)         # compare with this calibration only
+    p = cfg.policy['printer']
+    pr = door_module().RT.PrinterPose.from_measured(p['x'], p['y'], np.deg2rad(p['yaw_deg']))
+    rgb = TestShutHandleCheck()._image(T_BC, pr.handle_seen)
+    cli._basecam_handle_check(cfg, 'base', SimpleNamespace(T_base_cam=T_BC), rgb, INTR)
+    out = capsys.readouterr().out
+    assert 'this calibration: ' in out and 'no cyan blob' not in out
+    assert 'px away' in out

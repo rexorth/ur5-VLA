@@ -26,8 +26,12 @@ Preconditions:
   `|chunk - q| max` near 5 deg (the sine's amplitude). It ends `[exit 0]`.
 - **Door backend.** Run
   `$V ur5vla $E --lerobot -- policy-check -c $E/door_dry.yaml -p $E/door_rl_dry.yaml -n 3`.
-  The log shows `backend='door', chunk_len=4, action_dt=0.1`, the checkpoint's sha256 and update,
-  and three query lines of a few ms each.
+  The log shows `backend='door', chunk_len=4, action_dt=0.2` (`time_scale: 2`), the checkpoint's sha256
+  and `checkpoint_iter: 26400`, and query lines of a few ms each. The synthetic cameras never show the
+  handle, so the backend's start check holds the arm: each query's `|chunk - q|` is 0.00 deg.
+- **`--step`.** `printf '\n\nq\n' | $V ur5vla $E --lerobot -- policy-check -c $E/door_dry.yaml -p $E/door_rl_dry.yaml --step`
+  takes two observations. Under each query line it prints one `key: value` line for every key of the
+  backend's `chunk.info` (`hold: True`, `held_steps`, `looks`, `checks`, `door_deg`).
 
 ## Gotchas
 

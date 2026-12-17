@@ -8,7 +8,7 @@
 #   ur5v ur5vla <E> [--lerobot] [--timeout S] -- <ur5vla args...>
 #                                        run one ur5vla command (allowlisted), logged into <E>/logs
 #   ur5v exec <E> [--lerobot] [--timeout S] [--label L] -- <command...>
-#                                        run any other command (door_offline.py, pytest) the same way;
+#                                        run any other command (pytest) the same way;
 #                                        a leading `python` means the venv's python
 #   ur5v cleanup <E>                     stop anything still running from <E>; evidence stays
 set -euo pipefail
@@ -17,10 +17,6 @@ REPO=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse --show-toplevel)
 cd "$REPO"
 VENV=.venv
 ALLOWED='state gripper io policy-check run prepare move to-lerobot'
-# The door inputs that live outside this repo (bring-up step 1 in docs/door-policy.md).
-RS=$(dirname "$REPO")/robosimstudio-abhay
-DOOR_TICKS=$RS/examples/live/twins/printer_door/ref/ticks_ep008.npz
-DOOR_FRAMES=/data/ur5VLA-data/20261106-031031_demo/ep_008/cameras
 
 die() { echo "ur5v: $*" >&2; exit 2; }
 
@@ -81,9 +77,9 @@ from ur5vla import config as C; c = C.load('configs/dry_run.yaml')
 assert c.robot.dry_run and all(v.get('type') == 'synthetic' for v in c.cameras.values())" 2>/dev/null
   then echo "dry_run  configs/dry_run.yaml: dry_run on, synthetic cameras"
   else echo "dry_run  configs/dry_run.yaml is not a pure dry run any more"; ok=0; fi
-  read -r rt ck < <(.venv/bin/python -c "
-import yaml; p = yaml.safe_load(open('configs/policy/door_rl.yaml')); print(p['runtime'], p['checkpoint'])")
-  for f in "$rt" "$ck" "$DOOR_TICKS" "$DOOR_FRAMES/wrist/rgb" "$DOOR_FRAMES/base/rgb"; do
+  read -r bk ck < <(.venv/bin/python -c "
+import yaml; p = yaml.safe_load(open('configs/policy/door_rl.yaml')); print(p['backend'].rsplit(':', 1)[0], p['checkpoint'])")
+  for f in "$bk" "$ck"; do
     if [ -e "$f" ]; then echo "door     have $f"; else echo "door     MISSING $f (the door journeys can't run)"; fi
   done
   [ $ok = 1 ] && echo "OK: worth driving" || { echo "NOT OK"; exit 1; }

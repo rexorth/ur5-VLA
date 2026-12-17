@@ -708,7 +708,7 @@ ur5vla calibrate-basecam -c configs/door.yaml -p configs/policy/door_rl.yaml --r
 | `--tag-ids`, `--tag-spacing` | The 36h11 id (default 0), or a row-major grid of ids with its centre-to-centre spacing |
 | `--camera` | The camera to calibrate (default `base`) |
 | `--out` | Where to write it (default `configs/calibration/base_eye_to_hand.yaml`). An existing file is never overwritten unless `--force` |
-| `-p` | The door policy file. Optional: with it, the command also checks the shut handle ([below](#check-3)) |
+| `-p` | The door policy file (`configs/policy/door_rl.yaml`, whose `backend:` is RoboSimStudio's `door_backend.py`). Optional: with it, the command also checks the shut handle ([below](#check-3)) |
 | `--still-rad-s` | Refuse a capture while a joint moves faster than this (default 0.1) |
 | `--record` | No robot, no camera: recompute from a saved record, including the shut-handle check |
 | `--note`, `-y` | A note for the calibration file; start freedrive without asking |
@@ -1376,7 +1376,7 @@ uv run scripts/serve_policy.py [--port=8000] [--default_prompt="..."] [--record]
 
 | Key | Backend | Meaning |
 |---|---|---|
-| `backend` | both | `openpi`, `lerobot`, `replay` or `door`, `package.module:Class` or `/absolute/path/file.py:Class` for a backend of your own (a `PolicyBackend` subclass) |
+| `backend` | both | `openpi`, `lerobot`, `replay` or `scripted`, `package.module:Class` or `/absolute/path/file.py:Class` for a backend of your own (a `PolicyBackend` subclass) |
 | `host`, `port` | both | Where the server listens |
 | `action_hz` | both | Rate of the training data's actions; sets the chunk's step spacing |
 | `camera_map` | both | Logical camera (`base`, `wrist`) → the policy's camera name |
@@ -1403,7 +1403,7 @@ uv run scripts/serve_policy.py [--port=8000] [--default_prompt="..."] [--record]
 | `lerobot_pi05_base.yaml` | Plumbing test only, against the bfloat16 base copy; never run it on the arm |
 | `openpi_ur5_finetuned.yaml` | Template for an openpi model trained on this cell's data |
 | `lerobot_ur5_finetuned.yaml` | Template for a LeRobot model trained on this cell's data |
-| `door_rl.yaml` | The printer-door RL policy (in-process, no server; with `-c configs/door.yaml`). Its own runbook: [door-policy.md](door-policy.md) |
+| `door_rl.yaml` | The printer-door RL policy: RoboSimStudio's `DoorBackend`, loaded by file path (in-process, no server; with `-c configs/door.yaml`). Its own runbook: [door-policy.md](door-policy.md) |
 
 `ur5vla run --shadow` runs any policy on the live sensors, with every safety check, but sends the
 arm and gripper nothing during an episode; the commands it would have sent are recorded. The moves to
@@ -1429,6 +1429,9 @@ policy-camera frames, calls the server, and prints:
 - chunk length H and step spacing dt;
 - how far step 0 and the whole chunk are from the current joints, in degrees;
 - the gripper range.
+
+With `--step` it takes one observation per Enter, and also prints each key of the backend's `chunk.info`
+(for the door backend: the door angle, each camera's looks, its checks).
 
 **Reading it.**
 - For a policy trained on this robot, the step-0 distance should be small. A large one means the

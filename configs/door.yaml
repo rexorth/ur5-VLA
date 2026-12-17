@@ -1,6 +1,6 @@
 # The cell set up for the PRINTER-DOOR policy: a reinforcement-learning policy trained in RoboSimStudio
-# (examples/10_ur5_cell/door_rl) that opens the 3D printer's door. Policy file:
-# configs/policy/door_rl.yaml. Runbook: docs/door-policy.md.
+# (examples/10_ur5_cell/door_rl) that opens the 3D printer's door, run by RoboSimStudio's own DoorBackend.
+# Policy file: configs/policy/door_rl.yaml. Runbook: docs/door-policy.md.
 #
 #   .venv-lerobot/bin/ur5vla run -c configs/door.yaml -p configs/policy/door_rl.yaml --start printer_view --shadow
 #

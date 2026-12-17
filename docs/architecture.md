@@ -399,7 +399,7 @@ names and unit conversion; the server applies its own checkpoint's normalisation
   `close()`. A backend with nothing more to give raises `PolicyDone(reason, detail)`, which ends the
   episode as `policy_done`, with the reason as `detail` and the backend's `detail` dict (what it
   measured) as `measured` in the end event and the episode's result. `chunk_refused()` follows an `infer()` whose chunk the loop refused (`late` or
-  `reset`), so a backend that remembers its own output can forget it: the door policy puts back its
+  `reset`), so a backend that remembers its own output can forget it: the door backend puts back its
   last action, gripper command and chain target.
 - **The context.** `attach(ctx)` gets a `BackendContext`: the run's `cfg` and `intrinsics`, plus
   `camera_poses` (a `CameraPose` for each camera with a `calibration:`, either on the arm,
@@ -408,6 +408,8 @@ names and unit conversion; the server applies its own checkpoint's normalisation
   package reads these and its own policy section, never `cfg`. The CLI builds them from the run
   config: each camera's `calibration:` file and optional `intrinsics:` (used only when the driver
   reports none), and the `ft_sensor` block.
+  The printer-door policy is such a backend. It lives in RoboSimStudio (`door_backend.py`), and
+  `configs/policy/door_rl.yaml` loads it by file path, so nothing of the door is in this package.
 - **One output form.** Every `ActionChunk` holds absolute joint targets in radians (H×6), a gripper
   value per step (0 open … 1 closed), the step spacing `dt`, and `t_start`, when step 0 is due:
   the time of the observation it answers, or for the door policy, whose steps run on from its last
