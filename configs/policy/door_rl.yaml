@@ -22,7 +22,7 @@ checkpoint: /home/omey/abhay_ws/robosimstudio-abhay/examples/10_ur5_cell/door_rl
 # yaw of that +x. MEASURE IT ONCE PER SESSION before any real run (docs/door-policy.md, "Printer pose").
 # These are the training's nominal values. The policy trained with the printer within +-4 cm and
 # +-6 deg of them, its yaw known to 2.5 deg.
-printer: {x: 0.9273, y: -0.1937, yaw_deg: 178.26}
+printer: {x: 0.8996, y: -0.1380, yaw_deg: 179.81}
 
 # The cameras the cyan handle is looked for in. Each cyan blob's ray (through the camera's calibration;
 # for the wrist, with the arm's pose when the frame was taken) must meet the circle the handle's centre
