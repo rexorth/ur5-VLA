@@ -198,7 +198,8 @@ class EpisodeRecorder:
     # ---- internals ----
 
     def _write_line(self, f, record: dict[str, Any]) -> None:
-        line = json.dumps(_jsonable(record), default=str)   # a value JSON cannot encode (a Path, a set) is written as str() instead of raising
+        # A value JSON cannot encode (a Path, a set) is written as str() instead of raising.
+        line = json.dumps(_jsonable(record), default=str)
         with self._file_lock:
             if f is not None and not f.closed:
                 f.write(line + '\n')
