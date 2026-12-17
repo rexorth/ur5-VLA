@@ -23,8 +23,6 @@ BACKENDS: dict[str, str] = {
     'replay': 'ur5vla.policy.replay:ReplayBackend',
     # Not a model: an engineered skill driving the arm, to collect training data (skills/).
     'scripted': 'ur5vla.policy.scripted:ScriptedBackend',
-    # A reinforcement-learning policy trained in RoboSimStudio to open the 3D printer's door.
-    'door': 'ur5vla.policy.door:DoorBackend',
 }
 
 

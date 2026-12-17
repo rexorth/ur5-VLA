@@ -553,7 +553,7 @@ def parse(raw: dict[str, Any], source: str | None = None) -> RunConfig:
                               f'got {cam["rotate"]!r}')
     policy = raw.get('policy') or {}
     if policy and 'backend' not in policy:
-        raise ConfigError('policy.backend is required (openpi | lerobot | replay | scripted | door, '
+        raise ConfigError('policy.backend is required (openpi | lerobot | replay | scripted, '
                           'or package.module:Class)')
     safety = from_dict(SafetyConfig, raw.get('safety'), 'safety')
     ft_sensor = from_dict(FTSensorConfig, raw.get('ft_sensor'), 'ft_sensor')

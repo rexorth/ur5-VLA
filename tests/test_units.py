@@ -258,7 +258,7 @@ def test_shipped_configs_parse(policy):
     cfg = config_mod.load(CONFIGS / 'cell.yaml', policy)
     backend = cfg.policy['backend']
     # Against the registry, not a hand-written list, so adding a backend does not break this. A
-    # backend file from another checkout (door_26400.yaml's) must load, where that checkout exists.
+    # backend file from another checkout (door_rl.yaml's) must load, where that checkout exists.
     if backend not in BACKENDS:
         if not Path(backend.rsplit(':', 1)[0]).is_file():
             pytest.skip(f'{backend}: not on this machine')

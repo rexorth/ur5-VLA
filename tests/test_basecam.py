@@ -20,6 +20,7 @@ import cv2  # noqa: E402
 from ur5vla import cli  # noqa: E402
 from ur5vla.perception import basecam, tags  # noqa: E402
 from ur5vla.perception.handeye import CalibrationError, FixedCamera, invert, transform  # noqa: E402
+from rss_door import door_module, needs_door  # noqa: E402
 from ur5vla.robot.kinematics import fk  # noqa: E402
 from ur5vla.types import CameraIntrinsics, Frame  # noqa: E402
 
@@ -156,20 +157,21 @@ class FakePrinter:
         return self.handle_seen, float(miss)
 
 
+@needs_door
 class TestShutHandleCheck:
     def _image(self, T_bc, p):
         uv, _ = cv2.projectPoints(invert(T_bc)[:3, :3] @ p + invert(T_bc)[:3, 3], np.zeros(3), np.zeros(3),
                                   INTR.matrix, INTR.dist)
         u, v = uv.reshape(2)
         img = np.zeros((480, 640, 3), np.uint8)
-        img[int(v) - 4:int(v) + 4, int(u) - 4:int(u) + 4] = (0, 200, 200)       # cyan: hue 180
+        img[int(v) - 4:int(v) + 4, int(u) - 4:int(u) + 4] = (20, 160, 204)     # the handle's cyan: hue 198
         return img
 
     def _check(self, rgb, T):
-        from ur5vla.policy.door import DoorBackend, HandleDetectorConfig
+        door = door_module()
         printer = FakePrinter(T_BC[:3, 3] + T_BC[:3, :3] @ [0.1, 0.05, 1.5])
-        return printer, basecam.check_shut_handle(rgb, T, INTR, printer, HandleDetectorConfig(),
-                                                  DoorBackend.ray_from)
+        return printer, basecam.check_shut_handle(rgb, T, INTR, printer, door.DetectorConfig(),
+                                                  door.find_blobs, door.ray_from)
 
     def test_the_true_pose_puts_the_handle_on_its_blob(self):
         printer = FakePrinter(T_BC[:3, 3] + T_BC[:3, :3] @ [0.1, 0.05, 1.5])

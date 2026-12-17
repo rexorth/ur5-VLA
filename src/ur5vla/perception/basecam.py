@@ -277,14 +277,13 @@ class HandleCheck:
 
 
 def check_shut_handle(rgb: np.ndarray, T_base_cam: np.ndarray, intr: CameraIntrinsics, printer,
-                      detector, ray_from) -> HandleCheck:
+                      detector, find_blobs, ray_from) -> HandleCheck:
     """Project printer.handle_seen (the shut handle, in base) into the image through T_base_cam, and
-    compare with the cyan blob the door backend's detector (find_blobs on `detector`) finds nearest it,
+    compare with the cyan blob the door backend's `find_blobs(rgb, detector)` finds nearest it,
     by pixels and by how far that blob's ray misses the handle's circle (printer.handle_on_ray).
-    `ray_from` is DoorBackend.ray_from."""
+    `find_blobs` and `ray_from` are the door backend's functions of those names."""
     import cv2
 
-    from ..policy.door import find_blobs
     p_cam = apply(invert(T_base_cam), printer.handle_seen)
     uv, _ = cv2.projectPoints(p_cam.reshape(1, 3), np.zeros(3), np.zeros(3), intr.matrix, intr.dist)
     u, v = (float(x) for x in uv.reshape(2))
